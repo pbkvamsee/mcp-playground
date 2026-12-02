@@ -274,11 +274,34 @@ async def demo_checkout(flight: str = "", origin: str = "", destination: str = "
 
 @app.get("/.well-known/poppy.json")
 async def poppy_discovery():
-    # Preserved from existing project: discovery placeholder only, not full Poppy support.
-    from urllib.parse import urlsplit
-    return JSONResponse(content={"protocol_version": "1.0",
-                                 "organization": {"name": "MCP Playground", "domain": urlsplit(BASE_URL).hostname},
-                                 "web": {}})
+    return JSONResponse(content={
+        "protocol_version": "1.0",
+        "organization": {
+            "name": "MCP Playground",
+            "domain": "mcp-playground-production.up.railway.app",
+            "logo_uri": "https://mcp-playground-production.up.railway.app/logo-512.png",
+        },
+        "auth": {
+            "issuer": "https://mcp-playground-production.up.railway.app/",
+            "scopes": {
+                "hello:read": "Allows this application to call the hello tool and read its greeting response. Makes no changes to your account.",
+            },
+            "scope_hints": {
+                "hello:read": {
+                    "changes": "none",
+                    "personal_data": False,
+                },
+            },
+        },
+        "apis": [
+            {
+                "type": "mcp",
+                "url": "https://mcp-playground-production.up.railway.app/mcp",
+                "description": "MCP Playground test server. Provides a simple hello tool that returns a greeting.",
+            },
+        ],
+        "web": {},
+    })
 
 
 app.mount("/", mcp_app)
