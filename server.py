@@ -13,11 +13,14 @@ from datetime import date
 from html import escape
 from urllib.parse import urlencode
 
+import httpx2
+import jwt
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import JWTVerifier
+from fastmcp.server.dependencies import get_http_request
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mcp-playground")
@@ -29,6 +32,15 @@ DESCOPE_ISSUER = f"https://api.descope.com/v1/apps/{DESCOPE_PROJECT_ID}"
 DESCOPE_JWKS_URL = f"https://api.descope.com/{DESCOPE_PROJECT_ID}/.well-known/jwks.json"
 RESOURCE_METADATA_URL = f"{BASE_URL}/.well-known/oauth-protected-resource/mcp"
 PORT = int(os.environ.get("PORT", "8080"))
+
+# Token exchange (RFC 8693) demo: the MCP trades the agent's user token for a short-lived
+# token for a downstream API. Descope adds act.sub = this MCP's exchange client.
+DESCOPE_TOKEN_URL = f"https://api.descope.com/oauth2/v1/apps/{DESCOPE_PROJECT_ID}/token"
+TRIPS_API_URL = f"{BASE_URL}/api/trips"  # Descope resource "United Trips API (demo)"
+EXCHANGE_CLIENT_ID = os.environ.get("EXCHANGE_CLIENT_ID", "")
+EXCHANGE_CLIENT_SECRET = os.environ.get("EXCHANGE_CLIENT_SECRET", "")
+# Claims shown back to the user. Raw tokens are never returned or logged.
+SHOWN_CLAIMS = ("sub", "loyalty_id", "azp", "client_id", "aud", "scope", "act", "iss", "iat", "exp")
 
 AIRPORTS = {
     "ORD": {"name": "O'Hare International Airport", "city": "Chicago", "country": "United States"},
@@ -164,14 +176,69 @@ def lookup_airport(airport_code: str) -> dict:
     return {"airport_code": code, "found": True, **AIRPORTS[code], "demo": True}
 
 
+def _claims(token: str) -> dict:
+    """Decoded claims for display only. Signature is checked elsewhere (middleware / Trips API)."""
+    data = jwt.decode(token, options={"verify_signature": False})
+    return {k: data[k] for k in SHOWN_CLAIMS if k in data}
+
+
+async def _exchange_for_trips_api(subject_token: str) -> tuple[str | None, dict]:
+    """RFC 8693 token exchange at Descope. Returns (new_token, info) and never logs tokens."""
+    if not (EXCHANGE_CLIENT_ID and EXCHANGE_CLIENT_SECRET):
+        return None, {"status": "skipped", "reason": "EXCHANGE_CLIENT_ID/SECRET not configured"}
+    form = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token": subject_token,
+        "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "resource": TRIPS_API_URL,
+        "scope": "trips:read",
+        "client_id": EXCHANGE_CLIENT_ID,
+        "client_secret": EXCHANGE_CLIENT_SECRET,
+    }
+    async with httpx2.AsyncClient(timeout=10) as client:
+        resp = await client.post(DESCOPE_TOKEN_URL, data=form)
+    if resp.status_code != 200:
+        try:
+            err = resp.json()
+        except ValueError:
+            err = {"body": resp.text[:300]}
+        detail = {k: err.get(k) for k in ("error", "error_description", "errorCode", "errorDescription", "message") if err.get(k)}
+        logger.warning("token exchange failed: %s %s", resp.status_code, detail)
+        return None, {"status": "failed", "http_status": resp.status_code, **detail}
+    logger.info("token exchange ok for Trips API")
+    return resp.json()["access_token"], {"status": "ok"}
+
+
 @mcp.tool
-def get_booking(booking_reference: str) -> dict:
-    """Look up a synthetic booking using reference DEMO123. No PII or real PNR lookup."""
+async def get_booking(booking_reference: str) -> dict:
+    """Look up a synthetic booking using reference DEMO123. No PII or real PNR lookup.
+
+    Demonstrates delegation: the MCP exchanges the caller's token with Descope (RFC 8693)
+    and calls the downstream Trips API with a token that carries act (who is acting).
+    """
     reference = booking_reference.strip().upper()
-    booking = DEMO_BOOKINGS.get(reference)
-    if not booking:
-        return {"booking_reference": reference, "found": False, "hint": "Try DEMO123", "demo": True}
-    return {**booking, "found": True, "demo": True}
+    auth = get_http_request().headers.get("authorization", "")
+    agent_token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    chain = {"1_agent_token (from the agent to this MCP)": _claims(agent_token) if agent_token else None}
+
+    downstream_token, exchange = await _exchange_for_trips_api(agent_token) if agent_token else (None, {"status": "skipped"})
+    chain["2_exchange"] = exchange
+    result = None
+    if downstream_token:
+        chain["3_downstream_token (from this MCP to the Trips API)"] = _claims(downstream_token)
+        async with httpx2.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{TRIPS_API_URL}/{reference}", headers={"Authorization": f"Bearer {downstream_token}"})
+        chain["4_trips_api_response"] = {"http_status": resp.status_code}
+        if resp.status_code == 200:
+            result = resp.json()
+        else:
+            chain["4_trips_api_response"]["detail"] = resp.json().get("detail") if resp.headers.get("content-type", "").startswith("application/json") else resp.text[:200]
+
+    if result is None:  # Exchange not set up or failed: fall back to local demo data so the tool still answers.
+        booking = DEMO_BOOKINGS.get(reference)
+        result = ({**booking, "found": True} if booking else {"booking_reference": reference, "found": False, "hint": "Try DEMO123"})
+        result["source"] = "local fallback (token exchange did not complete)"
+    return {**result, "demo": True, "token_chain": chain}
 
 
 @mcp.tool
@@ -395,6 +462,33 @@ async def poppy_discovery():
         ],
         "web": {},
     })
+
+
+# Demo downstream API. Accepts only exchanged tokens: audience = Trips API, scope trips:read, act present.
+trips_verifier = JWTVerifier(
+    jwks_uri=DESCOPE_JWKS_URL,
+    issuer=[DESCOPE_ISSUER, DESCOPE_PROJECT_ID, f"https://api.descope.com/{DESCOPE_PROJECT_ID}"],
+    audience=TRIPS_API_URL,
+)
+
+
+@app.get("/api/trips/{reference}")
+async def trips_api(reference: str, request: Request):
+    auth = request.headers.get("authorization", "")
+    token = await trips_verifier.verify_token(auth[7:].strip()) if auth.lower().startswith("bearer ") else None
+    if token is None:
+        raise HTTPException(status_code=401, detail="Trips API needs a valid token issued for it (aud = Trips API)")
+    claims = token.claims or {}
+    if "trips:read" not in (token.scopes or []):
+        raise HTTPException(status_code=403, detail="Token lacks trips:read")
+    if not claims.get("act"):
+        raise HTTPException(status_code=403, detail="Trips API only accepts delegated tokens (act claim missing)")
+    logger.info("Trips API call: user=%s actor=%s", claims.get("sub"), claims.get("act"))
+    booking = DEMO_BOOKINGS.get(reference.strip().upper())
+    if not booking:
+        return {"booking_reference": reference.upper(), "found": False, "source": "United Trips API (demo)"}
+    return {**booking, "found": True, "source": "United Trips API (demo), via token exchange",
+            "served_for_user": claims.get("sub"), "acting_party": claims.get("act")}
 
 
 def _protected_resource_metadata() -> dict:
