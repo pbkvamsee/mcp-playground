@@ -1,9 +1,12 @@
 """Descope-protected FastMCP airline playground. All airline data is synthetic.
 
-The existing hello:read permission is reused for ALL tools during this learning
-phase. Demo checkout links do not reserve seats, charge money or write bookings.
+Auth is decided per tool (see TOOL_SCOPES): low-risk tools are public, the rest
+each need one Descope scope. A tools/call without a token gets 401, and one whose
+token lacks the scope gets 403 insufficient_scope, so the agent can step up.
+Demo checkout links do not reserve seats, charge money or write bookings.
 """
 
+import json
 import logging
 import os
 from datetime import date
@@ -14,9 +17,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastmcp import FastMCP
-from fastmcp.server.auth import RemoteAuthProvider, require_scopes
 from fastmcp.server.auth.providers.jwt import JWTVerifier
-from pydantic import AnyHttpUrl
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mcp-playground")
@@ -26,7 +27,7 @@ BASE_URL = os.environ.get("BASE_URL", "https://mcp-playground-production.up.rail
 MCP_SERVER_URL = f"{BASE_URL}/mcp"
 DESCOPE_ISSUER = f"https://api.descope.com/v1/apps/{DESCOPE_PROJECT_ID}"
 DESCOPE_JWKS_URL = f"https://api.descope.com/{DESCOPE_PROJECT_ID}/.well-known/jwks.json"
-REQUIRED_SCOPE = "hello:read"  # Temporary shared scope; split by tool in phase 2.
+RESOURCE_METADATA_URL = f"{BASE_URL}/.well-known/oauth-protected-resource/mcp"
 PORT = int(os.environ.get("PORT", "8080"))
 
 AIRPORTS = {
@@ -58,11 +59,28 @@ DEMO_BOOKINGS = {
     }
 }
 
-TOOL_NAMES = [
-    "say_hello", "search_flights", "get_flight_status", "lookup_airport",
-    "get_booking", "get_baggage_allowance", "get_available_seats",
-    "get_miles_balance", "create_checkout_link",
-]
+# Per-tool auth. None = public (no sign-in). Every registered tool MUST be listed;
+# startup fails otherwise, so a new tool can never become public by accident.
+PUBLIC = None
+TOOL_SCOPES = {
+    "lookup_airport": PUBLIC,
+    "get_baggage_allowance": PUBLIC,
+    "get_flight_status": PUBLIC,
+    "say_hello": PUBLIC,
+    "search_flights": PUBLIC,
+    "get_available_seats": "flights:read",
+    "get_booking": "trips:read",
+    "get_miles_balance": "mileageplus:read",
+    "create_checkout_link": "booking:write",
+}
+TOOL_NAMES = list(TOOL_SCOPES)
+SCOPES_SUPPORTED = sorted({scope for scope in TOOL_SCOPES.values() if scope})
+SCOPE_DESCRIPTIONS = {
+    "flights:read": "See seat availability on flights. Makes no changes.",
+    "trips:read": "View your trips and bookings. Makes no changes.",
+    "mileageplus:read": "View your MileagePlus miles balance. Makes no changes.",
+    "booking:write": "Start a booking checkout for you to review and pay.",
+}
 
 
 def _airport(code: str) -> str:
@@ -87,34 +105,27 @@ def _flight(flight_number: str) -> dict:
     raise ValueError("Unknown demo flight. Try DEMO101 or DEMO202.")
 
 
-# Existing OAuth discovery and JWT validation. No Railway/Descope changes required.
+# JWT validation only. Which scope is needed is decided per tool by ToolAuthMiddleware.
 token_verifier = JWTVerifier(
     jwks_uri=DESCOPE_JWKS_URL,
     issuer=DESCOPE_ISSUER,
     audience=MCP_SERVER_URL,
-    required_scopes=[REQUIRED_SCOPE],
 )
-auth_provider = RemoteAuthProvider(
-    token_verifier=token_verifier,
-    authorization_servers=[AnyHttpUrl(DESCOPE_ISSUER)],
-    base_url=BASE_URL,
-    scopes_supported=[REQUIRED_SCOPE],
-)
-mcp = FastMCP(name="Airline MCP Playground (Descope Protected)", auth=auth_provider)
+mcp = FastMCP(name="Airline MCP Playground (Descope Protected)")
 
 
 def hello(name: str) -> str:
     return f"Hello {name}! This message is coming from my MCP server in the cloud."
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def say_hello(name: str) -> str:
     """Greet a user to confirm this protected MCP server is connected."""
     logger.info("say_hello invoked")
     return hello(name)
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def search_flights(origin: str, destination: str, departure_date: str) -> dict:
     """Search synthetic flights by airport codes and departure date YYYY-MM-DD.
 
@@ -131,7 +142,7 @@ def search_flights(origin: str, destination: str, departure_date: str) -> dict:
     }
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def get_flight_status(flight_number: str) -> dict:
     """Get simulated status for DEMO101 or DEMO202. No real flight tracking."""
     flight = _flight(flight_number)
@@ -144,7 +155,7 @@ def get_flight_status(flight_number: str) -> dict:
     }
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def lookup_airport(airport_code: str) -> dict:
     """Look up demo airport metadata (ORD, IST, MKE, JFK, LHR, HYD, DXB)."""
     code = _airport(airport_code)
@@ -153,7 +164,7 @@ def lookup_airport(airport_code: str) -> dict:
     return {"airport_code": code, "found": True, **AIRPORTS[code], "demo": True}
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def get_booking(booking_reference: str) -> dict:
     """Look up a synthetic booking using reference DEMO123. No PII or real PNR lookup."""
     reference = booking_reference.strip().upper()
@@ -163,7 +174,7 @@ def get_booking(booking_reference: str) -> dict:
     return {**booking, "found": True, "demo": True}
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def get_baggage_allowance(cabin: str = "Economy") -> dict:
     """Return invented baggage policy for Economy or Business for demonstration."""
     normalized = cabin.strip().lower()
@@ -178,7 +189,7 @@ def get_baggage_allowance(cabin: str = "Economy") -> dict:
     }
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def get_available_seats(flight_number: str, cabin: str = "Economy") -> dict:
     """Show fictional seat availability for DEMO101 or DEMO202."""
     flight = _flight(flight_number)
@@ -191,7 +202,7 @@ def get_available_seats(flight_number: str, cabin: str = "Economy") -> dict:
     return {"flight_number": flight["flight_number"], "cabin": normalized.title(), "available_seats": seats, "demo": True}
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def get_miles_balance() -> dict:
     """Return the fixed balance of a fictional loyalty account, not the user's miles."""
     return {
@@ -204,7 +215,7 @@ def get_miles_balance() -> dict:
     }
 
 
-@mcp.tool(auth=require_scopes(REQUIRED_SCOPE))
+@mcp.tool
 def create_checkout_link(flight_number: str, origin: str, destination: str, departure_date: str) -> dict:
     """Produce a link to a harmless DEMO checkout page. NO booking or payment occurs."""
     flight = _flight(flight_number)
@@ -220,6 +231,91 @@ def create_checkout_link(flight_number: str, origin: str, destination: str, depa
     }
 
 
+def _challenge(status: int, scope: str, error: str = "", description: str = "") -> dict:
+    parts = [f'resource_metadata="{RESOURCE_METADATA_URL}"', f'scope="{scope}"']
+    if error:
+        parts.insert(0, f'error="{error}"')
+    if description:
+        parts.append(f'error_description="{description}"')
+    return {
+        "status": status,
+        "headers": {"WWW-Authenticate": "Bearer " + ", ".join(parts)},
+        "body": {"error": error or "unauthorized", "required_scope": scope},
+    }
+
+
+async def _decide(body: bytes, authorization: str) -> dict | None:
+    """Return a 401/403 challenge, or None to let the MCP request through."""
+    try:
+        payload = json.loads(body or b"null")
+    except ValueError:
+        return None  # Not JSON; FastMCP returns its own parse error.
+    messages = payload if isinstance(payload, list) else [payload]
+    needed = set()
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("method") == "tools/call":
+            name = (msg.get("params") or {}).get("name", "")
+            if name in TOOL_SCOPES and TOOL_SCOPES[name]:
+                needed.add(TOOL_SCOPES[name])
+            logger.info("tools/call %s -> %s", name, TOOL_SCOPES.get(name, "unknown tool") or "public")
+
+    token = None
+    if authorization.lower().startswith("bearer "):
+        token = await token_verifier.verify_token(authorization[7:].strip())
+        if token is None:  # A token was sent but is bad or expired: always reject it.
+            return _challenge(401, " ".join(sorted(needed)) or SCOPES_SUPPORTED[0],
+                              "invalid_token", "Token is invalid or expired")
+    if not needed:
+        return None
+    if token is None:
+        return _challenge(401, " ".join(sorted(needed)))
+    granted = set(token.scopes or [])
+    missing = needed - granted
+    if missing:
+        client = (token.claims or {}).get("azp", "unknown")
+        logger.info("step-up needed: client=%s missing=%s", client, sorted(missing))
+        # Ask for what the token already has plus what is missing, so nothing is lost.
+        return _challenge(403, " ".join(sorted(granted | needed)), "insufficient_scope",
+                          f"This tool needs {', '.join(sorted(missing))}")
+    return None
+
+
+class ToolAuthMiddleware:
+    """ASGI gate in front of /mcp: reads the JSON-RPC body and applies TOOL_SCOPES."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or not scope["path"].startswith("/mcp"):
+            return await self.app(scope, receive, send)
+        chunks, more = [], True
+        while more:
+            message = await receive()
+            chunks.append(message.get("body", b""))
+            more = message.get("more_body", False)
+        body = b"".join(chunks)
+        headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
+        decision = await _decide(body, headers.get("authorization", ""))
+        if decision:
+            data = json.dumps(decision["body"]).encode()
+            out = [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode())]
+            out += [(k.lower().encode(), v.encode()) for k, v in decision["headers"].items()]
+            await send({"type": "http.response.start", "status": decision["status"], "headers": out})
+            return await send({"type": "http.response.body", "body": data})
+
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        return await self.app(scope, replay, send)
+
+
 mcp_app = mcp.http_app(path="/mcp")
 app = FastAPI(title="MCP + Descope + Poppy Playground", version="4.0.0", lifespan=mcp_app.lifespan)
 
@@ -232,7 +328,7 @@ async def homepage():
 <title>MCP Airline Playground</title><style>
 body{{font:16px system-ui,-apple-system,sans-serif;max-width:800px;margin:60px auto;padding:0 22px;color:#172b4d;line-height:1.6}}
 a{{color:#155eef}}code{{background:#f2f4f7;padding:2px 6px;border-radius:4px}}</style></head><body>
-<h1>MCP Airline Playground</h1><p><strong>9 protected MCP tools</strong> (8 mock airline tools + Hello World).</p>
+<h1>MCP Airline Playground</h1><p><strong>9 MCP tools</strong> (8 mock airline tools + Hello World), auth decided per tool.</p>
 <p>FastMCP + Railway + Descope OAuth. Streamable HTTP endpoint: <code>/mcp</code></p>
 <h2>Tools</h2><ul>{items}</ul>
 <p><strong>All airline data is fictional.</strong> No real booking, fares, inventory or charges.</p>
@@ -241,7 +337,7 @@ a{{color:#155eef}}code{{background:#f2f4f7;padding:2px 6px;border-radius:4px}}</
 <li><a href="/.well-known/oauth-protected-resource/mcp">OAuth protected resource metadata</a></li>
 <li><a href="/.well-known/poppy.json">Poppy placeholder discovery</a></li>
 <li><a href="/docs">REST API docs</a></li></ul>
-<p>MCP requests require a Descope bearer token with the <code>hello:read</code> scope.</p></body></html>"""
+<p>Public tools: <code>say_hello</code>, <code>search_flights</code>, <code>lookup_airport</code>, <code>get_baggage_allowance</code>, <code>get_flight_status</code>. Other tools need a Descope token with their scope: <code>flights:read</code>, <code>trips:read</code>, <code>mileageplus:read</code> or <code>booking:write</code>.</p></body></html>"""
 
 
 @app.get("/hello")
@@ -251,8 +347,8 @@ async def rest_hello(name: str = "World"):
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "service": "mcp-playground", "mcp_authentication": "required",
-            "oauth_provider": "Descope", "required_scope": REQUIRED_SCOPE,
+    return {"status": "healthy", "service": "mcp-playground", "mcp_authentication": "per-tool",
+            "oauth_provider": "Descope", "tool_scopes": {k: v or "public" for k, v in TOOL_SCOPES.items()},
             "airline_tools": 8, "total_tools": len(TOOL_NAMES), "tools": TOOL_NAMES, "demo": True}
 
 
@@ -282,33 +378,55 @@ async def poppy_discovery():
             "logo_uri": "https://mcp-playground-production.up.railway.app/logo-512.png",
         },
         "auth": {
-            "issuer": "https://mcp-playground-production.up.railway.app/",
-            "scopes": {
-                "hello:read": "Allows this application to call the hello tool and read its greeting response. Makes no changes to your account.",
-            },
+            "scopes": SCOPE_DESCRIPTIONS,
             "scope_hints": {
-                "hello:read": {
-                    "changes": "none",
-                    "personal_data": False,
-                },
+                "flights:read": {"changes": "none", "personal_data": False},
+                "trips:read": {"changes": "none", "personal_data": True},
+                "mileageplus:read": {"changes": "none", "personal_data": True},
+                "booking:write": {"changes": "creates", "personal_data": True},
             },
         },
         "apis": [
             {
                 "type": "mcp",
                 "url": "https://mcp-playground-production.up.railway.app/mcp",
-                "description": "MCP Playground test server. Provides a simple hello tool that returns a greeting.",
+                "description": "Airline MCP playground with synthetic data. Some tools are public; others need a scope.",
             },
         ],
         "web": {},
     })
 
 
-app.mount("/", mcp_app)
+def _protected_resource_metadata() -> dict:
+    return {
+        "resource": MCP_SERVER_URL,
+        "authorization_servers": [DESCOPE_ISSUER],
+        "scopes_supported": SCOPES_SUPPORTED,
+        "bearer_methods_supported": ["header"],
+        "resource_documentation": f"{BASE_URL}/",
+    }
+
+
+@app.get("/.well-known/oauth-protected-resource/mcp")
+@app.get("/.well-known/oauth-protected-resource")
+async def protected_resource_metadata():
+    return JSONResponse(content=_protected_resource_metadata())
+
+
+app.mount("/", ToolAuthMiddleware(mcp_app))
+
+
+async def _check_tool_map() -> None:
+    registered = {tool.name for tool in await mcp.list_tools()}
+    if registered != set(TOOL_SCOPES):
+        raise RuntimeError(f"TOOL_SCOPES out of sync with tools: {sorted(registered ^ set(TOOL_SCOPES))}")
 
 
 if __name__ == "__main__":
+    import asyncio
+    asyncio.run(_check_tool_map())
     logger.info("Starting Airline MCP Playground: %s", MCP_SERVER_URL)
     logger.info("Descope issuer: %s | audience: %s", DESCOPE_ISSUER, MCP_SERVER_URL)
-    logger.info("Protected MCP tools: %s", ", ".join(TOOL_NAMES))
+    for name, needed in TOOL_SCOPES.items():
+        logger.info("tool %s -> %s", name, needed or "public")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
