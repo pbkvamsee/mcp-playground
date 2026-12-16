@@ -46,7 +46,7 @@ EXCHANGE_CLIENT_SECRET = os.environ.get("EXCHANGE_CLIENT_SECRET", "")
 DESCOPE_BC_AUTHORIZE_URL = f"https://api.descope.com/oauth2/v1/apps/{DESCOPE_PROJECT_ID}/bc-authorize"
 CIBA_CLIENT_ID = EXCHANGE_CLIENT_ID  # same Governor client
 CIBA_CLIENT_SECRET = EXCHANGE_CLIENT_SECRET
-CIBA_WAIT_SECONDS = int(os.environ.get("CIBA_WAIT_SECONDS", "45"))  # how long one tool call waits for approval
+CIBA_WAIT_SECONDS = int(os.environ.get("CIBA_WAIT_SECONDS", "10"))  # short wait to catch quick approvals; then the agent asks again
 KNOWN_AGENTS = {  # display labels only; decisions use the client ID (azp)
     "https://claude.ai/oauth/mcp-oauth-client-metadata": "Claude",
     "https://claude.ai/oauth/claude-code-client-metadata": "Claude Code",
@@ -85,27 +85,38 @@ DEMO_BOOKINGS = {
 
 # Per-tool auth. None = public (no sign-in). Every registered tool MUST be listed;
 # startup fails otherwise, so a new tool can never become public by accident.
+# Connecting an agent only grants CONNECT (identity, no data). Data access is approved by the
+# member per scope through CIBA (see TOOL_APPROVALS), not granted to the agent's token.
 PUBLIC = None
+CONNECT = "account:connect"
 TOOL_SCOPES = {
     "lookup_airport": PUBLIC,
     "get_baggage_allowance": PUBLIC,
     "get_flight_status": PUBLIC,
     "say_hello": PUBLIC,
     "search_flights": PUBLIC,
-    "get_available_seats": "flights:read",
-    "get_booking": "trips:read",
-    "get_miles_balance": "mileageplus:read",
-    # Checkout needs a signed-in user, then a per-action CIBA approval for booking:write
-    # (no standing write access for the agent).
-    "create_checkout_link": "flights:read",
+    "get_available_seats": CONNECT,
+    "get_booking": CONNECT,
+    "get_miles_balance": CONNECT,
+    "create_checkout_link": CONNECT,
+}
+# Member approval each tool needs (CIBA): (scope, remember). remember=True keeps the grant in the
+# Governor (refresh token, ~30 days); False asks every time (writes).
+TOOL_APPROVALS = {
+    "get_available_seats": ("flights:read", True),
+    "get_booking": ("trips:read", True),
+    "get_miles_balance": ("mileageplus:read", True),
+    "create_checkout_link": ("booking:write", False),
+}
+APPROVAL_TEXT = {  # what the member sees in the approval request; {agent} is filled in
+    "flights:read": "{agent} wants to see seat availability for you",
+    "trips:read": "{agent} wants to see your trips and bookings",
+    "mileageplus:read": "{agent} wants to see your MileagePlus miles balance",
 }
 TOOL_NAMES = list(TOOL_SCOPES)
 SCOPES_SUPPORTED = sorted({scope for scope in TOOL_SCOPES.values() if scope})
 SCOPE_DESCRIPTIONS = {
-    "flights:read": "See seat availability on flights. Makes no changes.",
-    "trips:read": "View your trips and bookings. Makes no changes.",
-    "mileageplus:read": "View your MileagePlus miles balance. Makes no changes.",
-    "booking:write": "Start a booking checkout for you to review and pay.",
+    CONNECT: "Connect to your MileagePlus account. No access to your trips, miles or bookings; United asks you separately for those.",
 }
 
 
@@ -223,19 +234,154 @@ async def _exchange_for_trips_api(subject_token: str) -> tuple[str | None, dict]
     return resp.json()["access_token"], {"status": "ok"}
 
 
+# ---------- Member approvals (CIBA) held by the Governor ----------
+_PENDING_APPROVALS: dict[tuple, dict] = {}  # (user, scope, detail) -> pending CIBA request
+_GRANTS: dict[tuple, dict] = {}             # (user, scope) -> remembered grant (in memory for the demo)
+
+
+def _caller() -> dict:
+    """Who is calling: member (sub/email) and agent (azp + display name), from the verified token."""
+    auth = get_http_request().headers.get("authorization", "")
+    raw = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    full = jwt.decode(raw, options={"verify_signature": False}) if raw else {}
+    azp = full.get("azp", "")
+    return {"raw": raw, "sub": full.get("sub"), "email": full.get("email"), "azp": azp,
+            "agent": KNOWN_AGENTS.get(azp, azp or "An AI assistant")}
+
+
+async def _ciba_start(login_hint: str, binding_message: str, scope: str, remember: bool) -> dict:
+    scopes = f"openid {scope}" + (" offline_access" if remember else "")
+    form = {"client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET, "scope": scopes,
+            "login_hint": login_hint, "binding_message": binding_message}
+    async with httpx2.AsyncClient(timeout=10) as client:
+        resp = await client.post(DESCOPE_BC_AUTHORIZE_URL, data=form)
+    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"body": resp.text[:300]}
+    if resp.status_code != 200 or "auth_req_id" not in body:
+        detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription", "message", "body") if body.get(k)}
+        logger.warning("CIBA start failed: %s %s", resp.status_code, detail)
+        return {"status": "failed", "http_status": resp.status_code, **detail}
+    logger.info("CIBA approval requested for %s (expires_in=%s)", scope, body.get("expires_in"))
+    return {"status": "pending", "auth_req_id": body["auth_req_id"], "interval": int(body.get("interval") or 5),
+            "expires_at": time.time() + int(body.get("expires_in") or 600)}
+
+
+async def _token_call(form: dict) -> tuple[int, dict]:
+    form = {**form, "client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET}
+    async with httpx2.AsyncClient(timeout=10) as client:
+        resp = await client.post(DESCOPE_TOKEN_URL, data=form)
+    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    return resp.status_code, body
+
+
+async def _ciba_poll(auth_req_id: str) -> tuple[str, dict | None, dict]:
+    """One poll. Returns (state, token_response, detail): state is approved/pending/denied/expired/failed."""
+    status, body = await _token_call({"grant_type": "urn:openid:params:grant-type:ciba", "auth_req_id": auth_req_id})
+    if status == 200 and body.get("access_token"):
+        return "approved", body, {}
+    err = body.get("error") or body.get("errorCode") or f"http_{status}"
+    detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription") if body.get(k)}
+    if err in ("authorization_pending", "slow_down"):
+        return "pending", None, detail
+    if err == "access_denied":
+        return "denied", None, detail
+    if err == "expired_token":
+        return "expired", None, detail
+    return "failed", None, {"http_status": status, **detail}
+
+
+async def _member_approval(tool: str, message: str | None = None, detail_key: tuple = ()) -> tuple[str | None, dict]:
+    """Get the member's approval for this tool's scope. Returns (approval_token, info).
+
+    approval_token is None when the member has not approved (yet); info then tells the agent what to do.
+    Read scopes are remembered (refresh token kept by the Governor); writes are approved every time.
+    """
+    scope, remember = TOOL_APPROVALS[tool]
+    who = _caller()
+    user = who["sub"]
+    if not (CIBA_CLIENT_ID and CIBA_CLIENT_SECRET):
+        return None, {"status": "APPROVAL_NOT_CONFIGURED"}
+
+    if remember:  # 1) remembered grant?
+        grant = _GRANTS.get((user, scope))
+        if grant and grant["expires_at"] > time.time() + 30:
+            return grant["access_token"], {"status": "approved", "how": "remembered approval", "scope": scope}
+        if grant and grant.get("refresh_token"):
+            status, body = await _token_call({"grant_type": "refresh_token", "refresh_token": grant["refresh_token"]})
+            if status == 200 and body.get("access_token"):
+                _store_grant(user, scope, body, grant.get("refresh_token"))
+                return body["access_token"], {"status": "approved", "how": "remembered approval (refreshed)", "scope": scope}
+            logger.info("remembered grant for %s no longer valid; asking the member again", scope)
+            _GRANTS.pop((user, scope), None)
+
+    if not who["email"]:
+        return None, {"status": "APPROVAL_UNAVAILABLE", "reason": "No email on the member's account to send the approval to"}
+
+    key = (user, scope, *detail_key)  # 2) pending request, or a new one
+    pending = _PENDING_APPROVALS.get(key)
+    resent = False
+    if not pending or pending["expires_at"] < time.time():
+        resent = bool(pending)
+        text = message or APPROVAL_TEXT[scope].format(agent=who["agent"])
+        pending = await _ciba_start(who["email"], text, scope, remember)
+        if pending["status"] != "pending":
+            return None, {"status": "APPROVAL_REQUEST_FAILED", "approval": pending}
+        pending["message"] = text
+        _PENDING_APPROVALS[key] = pending
+
+    state, body, detail = "pending", None, {}  # 3) short wait to catch a quick approval
+    deadline = min(time.time() + CIBA_WAIT_SECONDS, pending["expires_at"])
+    while state == "pending" and time.time() < deadline:
+        await asyncio.sleep(min(pending["interval"], max(1, deadline - time.time())))
+        state, body, detail = await _ciba_poll(pending["auth_req_id"])
+
+    info = {"scope": scope, "requested": pending["message"], "sent_to": "the member's email on file", **detail}
+    if state == "pending":
+        minutes = max(1, int((pending["expires_at"] - time.time()) // 60))
+        note = "Your earlier approval link expired, so a new one was sent. " if resent else ""
+        return None, {**info, "status": "WAITING_FOR_MEMBER_APPROVAL",
+                      "message_for_member": f"{note}United sent you an approval request by email: \"{pending['message']}\". "
+                                            f"Approve it (valid about {minutes} more minutes), then ask me to continue.",
+                      "next_step": "Tell the member to approve the email, then call this tool again with the same details."}
+    _PENDING_APPROVALS.pop(key, None)
+    if state != "approved":
+        return None, {**info, "status": "NOT_APPROVED", "state": state}
+    if _claims(body["access_token"]).get("sub") != user:  # must be the same member the agent acts for
+        logger.warning("CIBA approval subject mismatch")
+        return None, {**info, "status": "NOT_APPROVED", "state": "wrong_user"}
+    if remember:
+        _store_grant(user, scope, body, None)
+    return body["access_token"], {**info, "status": "approved", "how": "approved just now",
+                                  "approval_token": _claims(body["access_token"])}
+
+
+def _store_grant(user: str, scope: str, body: dict, old_refresh: str | None) -> None:
+    _GRANTS[(user, scope)] = {"access_token": body["access_token"],
+                              "refresh_token": body.get("refresh_token") or old_refresh,
+                              "expires_at": time.time() + int(body.get("expires_in") or 600)}
+
+
+def _needs_approval(info: dict) -> dict:
+    return {**{k: v for k, v in info.items() if k != "approval_token"}, "demo": True}
+
+
 @mcp.tool
 async def get_booking(booking_reference: str) -> dict:
     """Look up a synthetic booking using reference DEMO123. No PII or real PNR lookup.
 
-    Demonstrates delegation: the MCP exchanges the caller's token with Descope (RFC 8693)
-    and calls the downstream Trips API with a token that carries act (who is acting).
+    Needs the member's approval to view trips (asked once by email, then remembered). Demonstrates
+    delegation: the MCP exchanges the approved token with Descope (RFC 8693) and calls the
+    downstream Trips API with a token that carries act (who is acting).
     """
     reference = booking_reference.strip().upper()
-    auth = get_http_request().headers.get("authorization", "")
-    agent_token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    chain = {"1_agent_token (from the agent to this MCP)": _claims(agent_token) if agent_token else None}
+    approved_token, info = await _member_approval("get_booking")
+    if not approved_token:
+        return _needs_approval(info)
+    agent_raw = _caller()["raw"]
+    chain = {"0_member_approval": {k: info[k] for k in ("scope", "how") if k in info},
+             "1_agent_token (from the agent to this MCP)": _claims(agent_raw) if agent_raw else None,
+             "1b_approval_token (member approved trips:read for the Governor)": _claims(approved_token)}
 
-    downstream_token, exchange = await _exchange_for_trips_api(agent_token) if agent_token else (None, {"status": "skipped"})
+    downstream_token, exchange = await _exchange_for_trips_api(approved_token)
     chain["2_exchange"] = exchange
     result = None
     if downstream_token:
@@ -271,127 +417,67 @@ def get_baggage_allowance(cabin: str = "Economy") -> dict:
 
 
 @mcp.tool
-def get_available_seats(flight_number: str, cabin: str = "Economy") -> dict:
-    """Show fictional seat availability for DEMO101 or DEMO202."""
+async def get_available_seats(flight_number: str, cabin: str = "Economy") -> dict:
+    """Show fictional seat availability for DEMO101 or DEMO202.
+
+    Needs the member's approval to view seat availability (asked once by email, then remembered).
+    """
     flight = _flight(flight_number)
     normalized = cabin.strip().lower()
     if normalized not in {"economy", "business"}:
         raise ValueError("Supported demo cabins are Economy and Business")
+    approved_token, info = await _member_approval("get_available_seats")
+    if not approved_token:
+        return _needs_approval(info)
     seats = (["18A", "18C", "19D", "20F"] if flight["flight_number"] == "DEMO101" else ["12A", "12B", "13F"])
     if normalized == "business":
         seats = ["2A", "2D"] if flight["flight_number"] == "DEMO101" else ["3A", "3D"]
-    return {"flight_number": flight["flight_number"], "cabin": normalized.title(), "available_seats": seats, "demo": True}
+    return {"flight_number": flight["flight_number"], "cabin": normalized.title(), "available_seats": seats,
+            "member_approval": info.get("how"), "demo": True}
 
 
 @mcp.tool
-def get_miles_balance() -> dict:
-    """Return the fixed balance of a fictional loyalty account, not the user's miles."""
+async def get_miles_balance() -> dict:
+    """Return the fixed balance of a fictional loyalty account, not the user's miles.
+
+    Needs the member's approval to view their miles (asked once by email, then remembered).
+    """
+    approved_token, info = await _member_approval("get_miles_balance")
+    if not approved_token:
+        return _needs_approval(info)
     return {
         "account": "DEMO-LOYALTY-001",
         "program": "Airline Playground Rewards (fictional)",
         "balance_miles": 45000,
         "tier": "Explorer",
+        "member_approval": info.get("how"),
         "demo": True,
         "notice": "This balance is not connected to an authenticated person's real account.",
     }
-
-
-# Pending CIBA requests, keyed by (user, checkout details). In memory: fine for a single-instance demo.
-_PENDING_APPROVALS: dict[tuple, dict] = {}
-
-
-async def _ciba_start(login_hint: str, binding_message: str) -> dict:
-    form = {"client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET, "scope": "openid booking:write",
-            "login_hint": login_hint, "binding_message": binding_message}
-    async with httpx2.AsyncClient(timeout=10) as client:
-        resp = await client.post(DESCOPE_BC_AUTHORIZE_URL, data=form)
-    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"body": resp.text[:300]}
-    if resp.status_code != 200 or "auth_req_id" not in body:
-        detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription", "message", "body") if body.get(k)}
-        logger.warning("CIBA start failed: %s %s", resp.status_code, detail)
-        return {"status": "failed", "http_status": resp.status_code, **detail}
-    logger.info("CIBA approval requested (expires_in=%s)", body.get("expires_in"))
-    return {"status": "pending", "auth_req_id": body["auth_req_id"], "interval": int(body.get("interval") or 5),
-            "expires_at": time.time() + int(body.get("expires_in") or 300)}
-
-
-async def _ciba_poll(auth_req_id: str) -> tuple[str, str | None, dict]:
-    """One poll of the token endpoint. Returns (state, token, detail): state is approved/pending/denied/expired/failed."""
-    form = {"grant_type": "urn:openid:params:grant-type:ciba", "auth_req_id": auth_req_id,
-            "client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET}
-    async with httpx2.AsyncClient(timeout=10) as client:
-        resp = await client.post(DESCOPE_TOKEN_URL, data=form)
-    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-    if resp.status_code == 200 and body.get("access_token"):
-        return "approved", body["access_token"], {}
-    err = body.get("error") or body.get("errorCode") or f"http_{resp.status_code}"
-    detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription") if body.get(k)}
-    if err in ("authorization_pending", "slow_down"):
-        return "pending", None, detail
-    if err == "access_denied":
-        return "denied", None, detail
-    if err == "expired_token":
-        return "expired", None, detail
-    return "failed", None, {"http_status": resp.status_code, **detail}
 
 
 @mcp.tool
 async def create_checkout_link(flight_number: str, origin: str, destination: str, departure_date: str) -> dict:
     """Produce a link to a harmless DEMO checkout page. NO booking or payment occurs.
 
-    The member must approve each checkout: the MCP sends them an approval request (CIBA, by email)
-    and waits up to ~45 seconds. If they have not approved yet, call this tool again with the same
-    details after they approve.
+    The member approves every checkout: United emails them an approval request. If it is not
+    approved yet, tell the member, then call this tool again with the same details.
     """
     flight = _flight(flight_number)
     src, dst, day = _airport(origin), _airport(destination), _date(departure_date)
     if src == dst:
         raise ValueError("Origin and destination must be different")
-
-    auth = get_http_request().headers.get("authorization", "")
-    agent_claims = _claims(auth[7:].strip()) if auth.lower().startswith("bearer ") else {}
-    full = jwt.decode(auth[7:].strip(), options={"verify_signature": False}) if agent_claims else {}
-    user, email = agent_claims.get("sub"), full.get("email")
-    agent = KNOWN_AGENTS.get(agent_claims.get("azp", ""), agent_claims.get("azp", "an AI agent"))
-    if not (CIBA_CLIENT_ID and CIBA_CLIENT_SECRET):
-        return {"status": "APPROVAL_NOT_CONFIGURED", "demo": True}
-    if not email:
-        return {"status": "APPROVAL_UNAVAILABLE", "reason": "No email on the member's token to send the approval to", "demo": True}
-
-    key = (user, flight["flight_number"], src, dst, day)
-    pending = _PENDING_APPROVALS.get(key)
-    if not pending or pending["expires_at"] < time.time():
-        message = f"{agent} wants to start a checkout: {flight['flight_number']} {src}-{dst} on {day}"
-        pending = await _ciba_start(email, message)
-        if pending["status"] != "pending":
-            return {"status": "APPROVAL_REQUEST_FAILED", "approval": pending, "demo": True}
-        pending["message"] = message
-        _PENDING_APPROVALS[key] = pending
-
-    state, approval_token, detail = "pending", None, {}
-    deadline = min(time.time() + CIBA_WAIT_SECONDS, pending["expires_at"])
-    while state == "pending" and time.time() < deadline:
-        await asyncio.sleep(pending["interval"])
-        state, approval_token, detail = await _ciba_poll(pending["auth_req_id"])
-
-    approval = {"state": state, "requested": pending["message"], "sent_to": "the member's email on file", **detail}
-    if state == "pending":
-        return {"status": "WAITING_FOR_MEMBER_APPROVAL", "approval": approval, "demo": True,
-                "next_step": "Ask the member to approve the email from United (Descope), then call this tool again with the same details."}
-    _PENDING_APPROVALS.pop(key, None)
-    if state != "approved":
-        return {"status": "NOT_APPROVED", "approval": approval, "demo": True}
-
-    approval_claims = _claims(approval_token)
-    if approval_claims.get("sub") != user:  # approval must come from the same member the agent acts for
-        logger.warning("CIBA approval subject mismatch")
-        return {"status": "NOT_APPROVED", "approval": {**approval, "state": "wrong_user"}, "demo": True}
-    approval["approval_token"] = approval_claims
+    agent = _caller()["agent"]
+    message = f"{agent} wants to start a checkout: {flight['flight_number']} {src}-{dst} on {day}"
+    approved_token, info = await _member_approval("create_checkout_link", message,
+                                                  (flight["flight_number"], src, dst, day))
+    if not approved_token:
+        return _needs_approval(info)
     query = urlencode({"flight": flight["flight_number"], "origin": src, "destination": dst, "date": day})
     return {
         "checkout_url": f"{BASE_URL}/demo/checkout?{query}",
         "flight_number": flight["flight_number"], "origin": src, "destination": dst,
-        "departure_date": day, "status": "NOT_BOOKED", "approved_by_member": True, "approval": approval,
+        "departure_date": day, "status": "NOT_BOOKED", "approved_by_member": True, "approval": info,
         "demo": True, "notice": "Demonstration URL only. It cannot reserve a flight or collect payment.",
     }
 
@@ -502,7 +588,7 @@ a{{color:#155eef}}code{{background:#f2f4f7;padding:2px 6px;border-radius:4px}}</
 <li><a href="/.well-known/oauth-protected-resource/mcp">OAuth protected resource metadata</a></li>
 <li><a href="/.well-known/poppy.json">Poppy placeholder discovery</a></li>
 <li><a href="/docs">REST API docs</a></li></ul>
-<p>Public tools: <code>say_hello</code>, <code>search_flights</code>, <code>lookup_airport</code>, <code>get_baggage_allowance</code>, <code>get_flight_status</code>. Other tools need a Descope token with their scope: <code>flights:read</code>, <code>trips:read</code>, <code>mileageplus:read</code> or <code>booking:write</code>.</p></body></html>"""
+<p>Public tools: <code>say_hello</code>, <code>search_flights</code>, <code>lookup_airport</code>, <code>get_baggage_allowance</code>, <code>get_flight_status</code>. Other tools need the member to connect (<code>account:connect</code>, identity only) and then approve each kind of access by email (CIBA): seats, trips and miles once (remembered 30 days), checkout every time.</p></body></html>"""
 
 
 @app.get("/hello")
@@ -545,17 +631,14 @@ async def poppy_discovery():
         "auth": {
             "scopes": SCOPE_DESCRIPTIONS,
             "scope_hints": {
-                "flights:read": {"changes": "none", "personal_data": False},
-                "trips:read": {"changes": "none", "personal_data": True},
-                "mileageplus:read": {"changes": "none", "personal_data": True},
-                "booking:write": {"changes": "creates", "personal_data": True},
+                CONNECT: {"changes": "none", "personal_data": False},
             },
         },
         "apis": [
             {
                 "type": "mcp",
                 "url": "https://mcp-playground-production.up.railway.app/mcp",
-                "description": "Airline MCP playground with synthetic data. Some tools are public; others need a scope.",
+                "description": "Airline MCP playground with synthetic data. Some tools are public; others need the member to connect and approve access.",
             },
         ],
         "web": {},
