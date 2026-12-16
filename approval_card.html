@@ -25,6 +25,8 @@
            border: 1px solid var(--blue); background: transparent; color: var(--blue); }
   button.primary { background: var(--blue); color: #fff; }
   button:disabled { opacity: .5; cursor: default; }
+  .detail { margin-top: 6px; font-size: 15px; font-weight: 600; }
+  .detail small { display: block; font-weight: 400; font-size: 12px; color: light-dark(#6b7280, #9aa0a8); }
   .ok .icon { background: var(--ok); }
   .bad .icon { background: var(--bad); }
   .ok .dot, .bad .dot, .expired .dot { display: none; }
@@ -40,6 +42,7 @@
     <div class="title" id="title"></div>
     <p class="req" id="req"></p>
     <div class="meta" id="meta"><span class="dot"></span><span id="metaText"></span></div>
+    <div class="detail" id="detail" hidden></div>
     <div class="actions" id="actions"></div>
   </div>
 </div>
@@ -52,7 +55,7 @@
     clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   };
   const $ = (id) => document.getElementById(id);
-  let nextId = 1, pendingReqs = {}, approvalId = null, pollTimer = null, tickTimer = null, expiresAt = 0, toolName = "";
+  let nextId = 1, pendingReqs = {}, approvalId = null, pollTimer = null, tickTimer = null, expiresAt = 0, toolName = "", toolArgs = {};
 
   // ---- MCP Apps postMessage JSON-RPC (no SDK, so the card has no outside dependencies) ----
   function request(method, params) {
@@ -70,6 +73,7 @@
       const p = pendingReqs[msg.id]; delete pendingReqs[msg.id];
       return msg.error ? p.reject(msg.error) : p.resolve(msg.result);
     }
+    if (msg.method === "ui/notifications/tool-input") toolArgs = (msg.params || {}).arguments || {};
     if (msg.method === "ui/notifications/tool-result") onToolResult(msg.params || {});
     if (msg.method === "ui/notifications/tool-cancelled") hide();
     if (msg.method === "ui/resource-teardown") { stop(); window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*"); }
@@ -88,13 +92,15 @@
     .catch(() => notify("ui/notifications/initialized", {}));
 
   // ---- Rendering ----
-  function show({ cls, icon, title, req, meta, actions = [] }) {
+  function show({ cls, icon, title, req, meta, detail, actions = [] }) {
     const card = $("card");
     card.className = "card " + (cls || "");
     $("icon").innerHTML = ICONS[icon];
     $("title").textContent = title;
     $("req").textContent = req || ""; $("req").hidden = !req;
     $("metaText").textContent = meta || ""; $("meta").hidden = !meta;
+    const d = $("detail"); d.textContent = ""; d.hidden = !detail;
+    if (detail) { d.append(detail.main || ""); if (detail.sub) { const sm = document.createElement("small"); sm.textContent = detail.sub; d.append(sm); } }
     const box = $("actions"); box.innerHTML = ""; box.hidden = !actions.length;
     for (const a of actions) {
       const b = document.createElement("button");
@@ -153,6 +159,58 @@
            actions: [{ label: "Send a new email", primary: true, run: () => check(true, requested) }] });
   }
 
+  // After the member approves: call the original tool from the card (the server finishes the approval
+  // and checks it is the same member), show the answer here, and tell Claude through its context.
+  async function finish(requested) {
+    let r = null;
+    if (toolName) {
+      try { r = parseResult(await request("tools/call", { name: toolName, arguments: toolArgs })); } catch { r = null; }
+    }
+    const summary = r && summarize(toolName, r);
+    if (!summary) return askClaudeToContinue(requested);
+    show({ cls: "ok", icon: "check", title: "Approved by you", req: requested, detail: summary.detail,
+           actions: summary.link ? [{ label: "Open checkout", primary: true,
+                                       run: () => request("ui/open-link", { url: summary.link }).catch(() => {}) }] : [] });
+    request("ui/update-model-context", {
+      content: [{ type: "text", text: `The member approved "${requested}" in the United email. ` +
+                                      `${toolName} was called again from the approval card and returned: ${summary.text}` }],
+      structuredContent: r,
+    }).catch(() => {});
+  }
+
+  function askClaudeToContinue(requested) {
+    show({ cls: "ok", icon: "check", title: "Approved — continuing", req: requested });
+    const text = `I approved it in the United email ("${requested}"). Please continue` +
+                 (toolName ? ` by calling ${toolName} again with the same details.` : ".");
+    request("ui/message", { role: "user", content: [{ type: "text", text }] }).catch(() =>
+      show({ cls: "ok", icon: "check", title: "Approved", req: requested, meta: "Tell Claude to continue." }));
+  }
+
+  function summarize(tool, r) {
+    if (!r || r.status === "WAITING_FOR_MEMBER_APPROVAL" || r.status === "NOT_APPROVED" || r.error) return null;
+    if (r.balance_miles !== undefined) {
+      const t = `${Number(r.balance_miles).toLocaleString()} miles · ${r.tier} (demo account ${r.account})`;
+      return { text: t, detail: { main: `${Number(r.balance_miles).toLocaleString()} miles`, sub: `${r.tier} tier · demo account` } };
+    }
+    if (r.available_seats) {
+      const t = `${r.flight_number} ${r.cabin}: ${r.available_seats.join(", ")}`;
+      return { text: t, detail: { main: r.available_seats.join("  ·  "), sub: `${r.flight_number} · ${r.cabin} · available seats (demo)` } };
+    }
+    if (r.booking_reference) {
+      if (!r.found) return { text: `No booking ${r.booking_reference}`, detail: { main: `No booking ${r.booking_reference}`, sub: r.hint || "" } };
+      const t = `${r.booking_reference}: ${r.flight_number} ${r.origin}→${r.destination}, ${r.cabin} seat ${r.seat}, ${r.status}` +
+                (r.source ? ` (source: ${r.source})` : "");
+      return { text: t, detail: { main: `${r.flight_number}  ${r.origin} → ${r.destination}`,
+                                  sub: `${r.booking_reference} · ${r.cabin} · seat ${r.seat} · ${r.status}` } };
+    }
+    if (r.checkout_url) {
+      const t = `checkout link for ${r.flight_number} ${r.origin}-${r.destination} on ${r.departure_date} (demo, not booked): ${r.checkout_url}`;
+      return { text: t, link: r.checkout_url,
+               detail: { main: `${r.flight_number}  ${r.origin} → ${r.destination}  ·  ${r.departure_date}`, sub: "Demo checkout — nothing is booked or paid" } };
+    }
+    return { text: JSON.stringify(r).slice(0, 500), detail: { main: "Done" } };
+  }
+
   async function check(resend, requested) {
     let res;
     try {
@@ -165,12 +223,8 @@
     }
     stop();
     if (res.state === "approved") {
-      show({ cls: "ok", icon: "check", title: "Approved — continuing", req: res.requested || requested });
-      const text = `I approved it in the United email ("${res.requested || requested}"). Please continue` +
-                   (toolName ? ` by calling ${toolName} again with the same details.` : ".");
-      request("ui/message", { role: "user", content: [{ type: "text", text }] }).catch(() =>
-        show({ cls: "ok", icon: "check", title: "Approved", req: res.requested || requested,
-               meta: "Tell Claude to continue." }));
+      show({ cls: "ok", icon: "check", title: "Approved — getting it for you…", req: res.requested || requested });
+      finish(res.requested || requested);
     } else if (res.state === "denied") {
       show({ cls: "bad", icon: "x", title: "You denied this request", req: res.requested || requested });
     } else if (res.state === "expired") {
