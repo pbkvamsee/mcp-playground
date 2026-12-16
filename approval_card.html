@@ -29,7 +29,7 @@
   .detail small { display: block; font-weight: 400; font-size: 12px; color: light-dark(#6b7280, #9aa0a8); }
   .ok .icon { background: var(--ok); }
   .bad .icon { background: var(--bad); }
-  .ok .dot, .bad .dot, .expired .dot { display: none; }
+  .ok .dot, .bad .dot, .expired .dot, .done .dot { display: none; }
   .small { padding: 8px 12px; }
   .small .icon { flex-basis: 22px; height: 22px; }
   .small .icon svg { width: 13px; height: 13px; }
@@ -129,10 +129,40 @@
       show({ cls: "bad", icon: "x", title: "Not approved", req: r.requested,
              meta: r.state === "denied" ? "You denied this request in the email." : "The approval didn't complete." });
     } else {
-      const how = r.member_approval || r.approval?.how || r.token_chain?.["0_member_approval"]?.how;
-      if (how) show({ cls: "ok small", icon: "check", title: `Approved by you — ${how}` });
+      const a = r.token_chain?.["0_member_approval"] || {};
+      const how = r.member_approval || r.approval?.how || a.how;
+      const since = r.approved_on || a.approved_on;
+      const scope = r.approval_scope || a.scope;
+      if (how && how.startsWith("remembered")) rememberedChip(since, scope);
+      else if (how) show({ cls: "ok small", icon: "check", title: "Approved by you" });
       else hide();
     }
+  }
+
+  function friendlyDate(iso) {
+    if (!iso) return "earlier";
+    const d = new Date(iso + "T12:00:00");
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  // Standing access: say since when, and let the member take it back right here.
+  function rememberedChip(since, scope) {
+    show({ cls: "ok small", icon: "check", title: `Using your approval from ${friendlyDate(since)}`,
+           actions: scope ? [{ label: "Remove access", run: () => removeAccess(scope) }] : [] });
+  }
+
+  async function removeAccess(scope) {
+    let res = {};
+    try { res = parseResult(await request("tools/call", { name: "revoke_member_approval", arguments: { scope } })); } catch {}
+    if (!res.removed) {
+      return show({ cls: "bad small", icon: "x", title: "Couldn't remove access", meta: "Try again, or revoke it from your account." });
+    }
+    show({ cls: "small done", icon: "check", title: "Access removed",
+           meta: "Claude will need a new email approval next time." });
+    request("ui/update-model-context", {
+      content: [{ type: "text", text: `The member removed their remembered approval for ${scope}. ` +
+                                      "The next request for this data will send them a new approval email." }],
+    }).catch(() => {});
   }
 
   function waiting(requested, expiresIn, pollSeconds) {

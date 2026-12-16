@@ -47,6 +47,7 @@ EXCHANGE_CLIENT_ID = os.environ.get("EXCHANGE_CLIENT_ID", "")
 EXCHANGE_CLIENT_SECRET = os.environ.get("EXCHANGE_CLIENT_SECRET", "")
 # CIBA (per-action approval) demo: the MCP asks Descope to get the member's approval for one checkout.
 DESCOPE_BC_AUTHORIZE_URL = f"https://api.descope.com/oauth2/v1/apps/{DESCOPE_PROJECT_ID}/bc-authorize"
+DESCOPE_REVOKE_URL = f"https://api.descope.com/oauth2/v1/apps/{DESCOPE_PROJECT_ID}/revoke"
 CIBA_CLIENT_ID = EXCHANGE_CLIENT_ID  # same Governor client
 CIBA_CLIENT_SECRET = EXCHANGE_CLIENT_SECRET
 CIBA_WAIT_SECONDS = int(os.environ.get("CIBA_WAIT_SECONDS", "10"))  # short wait to catch quick approvals; then the agent asks again
@@ -103,6 +104,7 @@ TOOL_SCOPES = {
     "get_miles_balance": CONNECT,
     "create_checkout_link": CONNECT,
     "check_member_approval": CONNECT,  # app-only: used by the approval card, hidden from the model
+    "revoke_member_approval": CONNECT,  # app-only: "Remove access" in the approval card
 }
 # Member approval each tool needs (CIBA): (scope, remember). remember=True keeps the grant in the
 # Governor (refresh token, ~30 days); False asks every time (writes).
@@ -318,14 +320,16 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
     if remember:  # 1) remembered grant?
         grant = _GRANTS.get((user, scope))
         if grant and grant["expires_at"] > time.time() + 30:
-            return grant["access_token"], {"status": "approved", "how": "remembered approval", "scope": scope}
+            return grant["access_token"], {"status": "approved", "how": "remembered approval", "scope": scope,
+                                            "approved_on": grant["approved_on"]}
         if grant and grant.get("refresh_token"):
             # Ask for this one scope only: a refresh otherwise returns every scope on the member's consent.
             status, body = await _token_call({"grant_type": "refresh_token", "refresh_token": grant["refresh_token"],
                                               "scope": f"openid {scope} offline_access"})
             if status == 200 and body.get("access_token"):
-                _store_grant(user, scope, body, grant.get("refresh_token"))
-                return body["access_token"], {"status": "approved", "how": "remembered approval (refreshed)", "scope": scope}
+                _store_grant(user, scope, body, grant.get("refresh_token"), grant["approved_on"])
+                return body["access_token"], {"status": "approved", "how": "remembered approval (refreshed)", "scope": scope,
+                                              "approved_on": grant["approved_on"]}
             detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription", "message") if body.get(k)}
             logger.warning("refresh for %s failed: %s %s; asking the member again", scope, status, detail)
             _GRANTS.pop((user, scope), None)
@@ -398,8 +402,9 @@ def _drop_pending(key: tuple) -> None:
         _PENDING_BY_ID.pop(pending.get("id"), None)
 
 
-def _store_grant(user: str, scope: str, body: dict, old_refresh: str | None) -> None:
+def _store_grant(user: str, scope: str, body: dict, old_refresh: str | None, approved_on: str | None = None) -> None:
     _GRANTS[(user, scope)] = {"access_token": body["access_token"],
+                              "approved_on": approved_on or date.today().isoformat(),
                               "refresh_token": body.get("refresh_token") or old_refresh,
                               "expires_at": time.time() + int(body.get("expires_in") or 600)}
 
@@ -421,7 +426,7 @@ async def get_booking(booking_reference: str) -> dict:
     if not approved_token:
         return _needs_approval(info)
     agent_raw = _caller()["raw"]
-    chain = {"0_member_approval": {k: info[k] for k in ("scope", "how") if k in info},
+    chain = {"0_member_approval": {k: info[k] for k in ("scope", "how", "approved_on") if k in info},
              "1_agent_token (from the agent to this MCP)": _claims(agent_raw) if agent_raw else None,
              "1b_approval_token (member approved trips:read for the Governor)": _claims(approved_token)}
 
@@ -477,7 +482,8 @@ async def get_available_seats(flight_number: str, cabin: str = "Economy") -> dic
     if normalized == "business":
         seats = ["2A", "2D"] if flight["flight_number"] == "DEMO101" else ["3A", "3D"]
     return {"flight_number": flight["flight_number"], "cabin": normalized.title(), "available_seats": seats,
-            "member_approval": info.get("how"), "demo": True}
+            "member_approval": info.get("how"), "approval_scope": info.get("scope"),
+            "approved_on": info.get("approved_on"), "demo": True}
 
 
 @mcp.tool(app=APPROVAL_CARD)
@@ -495,6 +501,8 @@ async def get_miles_balance() -> dict:
         "balance_miles": 45000,
         "tier": "Explorer",
         "member_approval": info.get("how"),
+        "approval_scope": info.get("scope"),
+        "approved_on": info.get("approved_on"),
         "demo": True,
         "notice": "This balance is not connected to an authenticated person's real account.",
     }
@@ -553,6 +561,26 @@ async def check_member_approval(approval_id: str, resend: bool = False) -> dict:
             pending["result"] = (state, body, detail)  # kept until the tool is called again
     return {"state": state, "requested": pending["message"], "poll_seconds": pending["interval"],
             "expires_in": max(0, int(pending["expires_at"] - time.time()))}
+
+
+@mcp.tool(app=AppConfig(visibility=["app"]))
+async def revoke_member_approval(scope: str) -> dict:
+    """Used by the approval card only (hidden from the model): the member removes a remembered approval.
+
+    Forgets the grant and revokes its refresh token at Descope, so the agent has to ask by email again.
+    """
+    grant = _GRANTS.pop((_caller()["sub"], scope), None)
+    if not grant:
+        return {"removed": False, "reason": "no remembered approval for this scope"}
+    revoked = None
+    if grant.get("refresh_token"):
+        form = {"token": grant["refresh_token"], "token_type_hint": "refresh_token",
+                "client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET}
+        async with httpx2.AsyncClient(timeout=10) as client:
+            resp = await client.post(DESCOPE_REVOKE_URL, data=form)
+        revoked = resp.status_code == 200
+        logger.info("member removed remembered approval for %s (refresh token revoked: %s)", scope, revoked)
+    return {"removed": True, "scope": scope, "refresh_token_revoked": revoked}
 
 
 @mcp.resource(APPROVAL_CARD_URI, name="Member approval card", app=AppConfig(prefers_border=False))
