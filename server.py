@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 from datetime import date
 from html import escape
@@ -21,6 +22,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastmcp import FastMCP
+from fastmcp.apps.config import AppConfig
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.dependencies import get_http_request
 
@@ -99,6 +101,7 @@ TOOL_SCOPES = {
     "get_booking": CONNECT,
     "get_miles_balance": CONNECT,
     "create_checkout_link": CONNECT,
+    "check_member_approval": CONNECT,  # app-only: used by the approval card, hidden from the model
 }
 # Member approval each tool needs (CIBA): (scope, remember). remember=True keeps the grant in the
 # Governor (refresh token, ~30 days); False asks every time (writes).
@@ -237,6 +240,14 @@ async def _exchange_for_trips_api(subject_token: str) -> tuple[str | None, dict]
 # ---------- Member approvals (CIBA) held by the Governor ----------
 _PENDING_APPROVALS: dict[tuple, dict] = {}  # (user, scope, detail) -> pending CIBA request
 _GRANTS: dict[tuple, dict] = {}             # (user, scope) -> remembered grant (in memory for the demo)
+_PENDING_BY_ID: dict[str, tuple] = {}       # opaque approval_id (shown to the approval card) -> pending key
+
+# MCP Apps: the approval card shown in the chat while the member approves by email. It checks the
+# approval itself, so the member doesn't have to type "continue". Clients without MCP Apps get text.
+APPROVAL_CARD_URI = "ui://united/approval-card.html"
+APPROVAL_CARD = AppConfig(resource_uri=APPROVAL_CARD_URI)
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "approval_card.html"), encoding="utf-8") as _f:
+    APPROVAL_CARD_HTML = _f.read()
 
 
 def _caller() -> dict:
@@ -310,7 +321,8 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
             if status == 200 and body.get("access_token"):
                 _store_grant(user, scope, body, grant.get("refresh_token"))
                 return body["access_token"], {"status": "approved", "how": "remembered approval (refreshed)", "scope": scope}
-            logger.info("remembered grant for %s no longer valid; asking the member again", scope)
+            detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription", "message") if body.get(k)}
+            logger.warning("refresh for %s failed: %s %s; asking the member again", scope, status, detail)
             _GRANTS.pop((user, scope), None)
 
     if not who["email"]:
@@ -319,30 +331,36 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
     key = (user, scope, *detail_key)  # 2) pending request, or a new one
     pending = _PENDING_APPROVALS.get(key)
     resent = False
-    if not pending or pending["expires_at"] < time.time():
+    if not pending or (pending["expires_at"] < time.time() and not pending.get("result")):
         resent = bool(pending)
         text = message or APPROVAL_TEXT[scope].format(agent=who["agent"])
-        pending = await _ciba_start(who["email"], text, scope, remember)
+        pending = await _start_pending(key, user, who["email"], text, scope, remember,
+                                       pending["id"] if pending else None)
         if pending["status"] != "pending":
             return None, {"status": "APPROVAL_REQUEST_FAILED", "approval": pending}
-        pending["message"] = text
-        _PENDING_APPROVALS[key] = pending
 
-    state, body, detail = "pending", None, {}  # 3) short wait to catch a quick approval
-    deadline = min(time.time() + CIBA_WAIT_SECONDS, pending["expires_at"])
-    while state == "pending" and time.time() < deadline:
-        await asyncio.sleep(min(pending["interval"], max(1, deadline - time.time())))
-        state, body, detail = await _ciba_poll(pending["auth_req_id"])
+    if pending.get("result"):  # the approval card already saw the member's answer
+        state, body, detail = pending["result"]
+    else:  # 3) short wait to catch a quick approval
+        state, body, detail = "pending", None, {}
+        deadline = min(time.time() + CIBA_WAIT_SECONDS, pending["expires_at"])
+        while state == "pending" and time.time() < deadline:
+            await asyncio.sleep(min(pending["interval"], max(1, deadline - time.time())))
+            state, body, detail = await _ciba_poll(pending["auth_req_id"])
 
     info = {"scope": scope, "requested": pending["message"], "sent_to": "the member's email on file", **detail}
     if state == "pending":
         minutes = max(1, int((pending["expires_at"] - time.time()) // 60))
         note = "Your earlier approval link expired, so a new one was sent. " if resent else ""
         return None, {**info, "status": "WAITING_FOR_MEMBER_APPROVAL",
+                      "approval_id": pending["id"], "expires_in": max(0, int(pending["expires_at"] - time.time())),
+                      "poll_seconds": pending["interval"],
                       "message_for_member": f"{note}United sent you an approval request by email: \"{pending['message']}\". "
-                                            f"Approve it (valid about {minutes} more minutes), then ask me to continue.",
-                      "next_step": "Tell the member to approve the email, then call this tool again with the same details."}
-    _PENDING_APPROVALS.pop(key, None)
+                                            f"Approve it (valid about {minutes} more minutes). The approval card below "
+                                            "updates by itself once you approve.",
+                      "next_step": "Tell the member to approve the email. When the approval card (or the member) says "
+                                   "it is approved, call this tool again with the same details."}
+    _drop_pending(key)
     if state != "approved":
         return None, {**info, "status": "NOT_APPROVED", "state": state}
     if _claims(body["access_token"]).get("sub") != user:  # must be the same member the agent acts for
@@ -352,6 +370,25 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
         _store_grant(user, scope, body, None)
     return body["access_token"], {**info, "status": "approved", "how": "approved just now",
                                   "approval_token": _claims(body["access_token"])}
+
+
+async def _start_pending(key: tuple, user: str, email: str, text: str, scope: str, remember: bool,
+                         approval_id: str | None = None) -> dict:
+    """Send a new CIBA request and record it as pending. Keeps approval_id when re-sending."""
+    pending = await _ciba_start(email, text, scope, remember)
+    if pending["status"] != "pending":
+        return pending
+    pending.update(id=approval_id or secrets.token_urlsafe(12), user=user, email=email, message=text,
+                   scope=scope, remember=remember)
+    _PENDING_APPROVALS[key] = pending
+    _PENDING_BY_ID[pending["id"]] = key
+    return pending
+
+
+def _drop_pending(key: tuple) -> None:
+    pending = _PENDING_APPROVALS.pop(key, None)
+    if pending:
+        _PENDING_BY_ID.pop(pending.get("id"), None)
 
 
 def _store_grant(user: str, scope: str, body: dict, old_refresh: str | None) -> None:
@@ -364,7 +401,7 @@ def _needs_approval(info: dict) -> dict:
     return {**{k: v for k, v in info.items() if k != "approval_token"}, "demo": True}
 
 
-@mcp.tool
+@mcp.tool(app=APPROVAL_CARD)
 async def get_booking(booking_reference: str) -> dict:
     """Look up a synthetic booking using reference DEMO123. No PII or real PNR lookup.
 
@@ -416,7 +453,7 @@ def get_baggage_allowance(cabin: str = "Economy") -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(app=APPROVAL_CARD)
 async def get_available_seats(flight_number: str, cabin: str = "Economy") -> dict:
     """Show fictional seat availability for DEMO101 or DEMO202.
 
@@ -436,7 +473,7 @@ async def get_available_seats(flight_number: str, cabin: str = "Economy") -> dic
             "member_approval": info.get("how"), "demo": True}
 
 
-@mcp.tool
+@mcp.tool(app=APPROVAL_CARD)
 async def get_miles_balance() -> dict:
     """Return the fixed balance of a fictional loyalty account, not the user's miles.
 
@@ -456,7 +493,7 @@ async def get_miles_balance() -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(app=APPROVAL_CARD)
 async def create_checkout_link(flight_number: str, origin: str, destination: str, departure_date: str) -> dict:
     """Produce a link to a harmless DEMO checkout page. NO booking or payment occurs.
 
@@ -480,6 +517,40 @@ async def create_checkout_link(flight_number: str, origin: str, destination: str
         "departure_date": day, "status": "NOT_BOOKED", "approved_by_member": True, "approval": info,
         "demo": True, "notice": "Demonstration URL only. It cannot reserve a flight or collect payment.",
     }
+
+
+@mcp.tool(app=AppConfig(visibility=["app"]))
+async def check_member_approval(approval_id: str, resend: bool = False) -> dict:
+    """Used by the approval card only (hidden from the model): checks one pending approval once.
+
+    It can only look at approvals already started for the signed-in member; it never grants
+    anything itself. The tool that asked for the approval finishes it when called again.
+    """
+    key = _PENDING_BY_ID.get(approval_id)
+    pending = _PENDING_APPROVALS.get(key) if key else None
+    if not pending or pending.get("user") != _caller()["sub"]:
+        return {"state": "unknown"}
+    if pending.get("result"):
+        state = pending["result"][0]
+    elif pending["expires_at"] < time.time():
+        if not resend:
+            return {"state": "expired", "requested": pending["message"]}
+        fresh = await _start_pending(key, pending["user"], pending["email"], pending["message"],
+                                     pending["scope"], pending["remember"], pending["id"])
+        if fresh["status"] != "pending":
+            return {"state": "failed"}
+        pending, state = fresh, "pending"
+    else:
+        state, body, detail = await _ciba_poll(pending["auth_req_id"])
+        if state != "pending":
+            pending["result"] = (state, body, detail)  # kept until the tool is called again
+    return {"state": state, "requested": pending["message"], "poll_seconds": pending["interval"],
+            "expires_in": max(0, int(pending["expires_at"] - time.time()))}
+
+
+@mcp.resource(APPROVAL_CARD_URI, name="Member approval card", app=AppConfig(prefers_border=False))
+def approval_card() -> str:
+    return APPROVAL_CARD_HTML
 
 
 def _challenge(status: int, scope: str, error: str = "", description: str = "") -> dict:

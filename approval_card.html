@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Member approval</title>
+<style>
+  :root { color-scheme: light dark; --blue: #0a5cff; --ok: #12805c; --bad: #c4312e; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: transparent; font: 14px/1.45 var(--font-sans, -apple-system, "Segoe UI", system-ui, sans-serif);
+               color: var(--color-text-primary, light-dark(#1a1a1a, #f2f2f2)); }
+  .card { display: flex; gap: 12px; align-items: flex-start; padding: 14px 16px; border-radius: 12px;
+          border: 1px solid light-dark(#e3e6eb, #33363b); background: light-dark(#f7f9fc, #1d1f23); }
+  .card[hidden] { display: none; }
+  .icon { flex: 0 0 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: #fff; background: var(--blue); }
+  .icon svg { width: 18px; height: 18px; }
+  .body { flex: 1; min-width: 0; }
+  .title { font-weight: 600; }
+  .req { margin: 2px 0 0; color: light-dark(#4a4f57, #b9bec6); }
+  .meta { margin-top: 6px; font-size: 12px; color: light-dark(#6b7280, #9aa0a8); display: flex; gap: 6px; align-items: center; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--blue); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+  button { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 8px; cursor: pointer;
+           border: 1px solid var(--blue); background: transparent; color: var(--blue); }
+  button.primary { background: var(--blue); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .ok .icon { background: var(--ok); }
+  .bad .icon { background: var(--bad); }
+  .ok .dot, .bad .dot, .expired .dot { display: none; }
+  .small { padding: 8px 12px; }
+  .small .icon { flex-basis: 22px; height: 22px; }
+  .small .icon svg { width: 13px; height: 13px; }
+</style>
+</head>
+<body>
+<div class="card" id="card" hidden>
+  <div class="icon" id="icon"></div>
+  <div class="body">
+    <div class="title" id="title"></div>
+    <p class="req" id="req"></p>
+    <div class="meta" id="meta"><span class="dot"></span><span id="metaText"></span></div>
+    <div class="actions" id="actions"></div>
+  </div>
+</div>
+<script>
+(() => {
+  const ICONS = {
+    mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5 9-10"/></svg>',
+    x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  };
+  const $ = (id) => document.getElementById(id);
+  let nextId = 1, pendingReqs = {}, approvalId = null, pollTimer = null, tickTimer = null, expiresAt = 0, toolName = "";
+
+  // ---- MCP Apps postMessage JSON-RPC (no SDK, so the card has no outside dependencies) ----
+  function request(method, params) {
+    const id = nextId++;
+    window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+    return new Promise((resolve, reject) => { pendingReqs[id] = { resolve, reject }; });
+  }
+  function notify(method, params) { window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*"); }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.id !== undefined && !msg.method && pendingReqs[msg.id]) {
+      const p = pendingReqs[msg.id]; delete pendingReqs[msg.id];
+      return msg.error ? p.reject(msg.error) : p.resolve(msg.result);
+    }
+    if (msg.method === "ui/notifications/tool-result") onToolResult(msg.params || {});
+    if (msg.method === "ui/notifications/tool-cancelled") hide();
+    if (msg.method === "ui/resource-teardown") { stop(); window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*"); }
+    if (msg.method === "ping" && msg.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+  });
+
+  new ResizeObserver(() => notify("ui/notifications/size-changed",
+    { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight })).observe(document.body);
+
+  request("ui/initialize", { appInfo: { name: "United member approval", version: "1.0.0" },
+                             appCapabilities: {}, protocolVersion: "2026-01-26" })
+    .then((res) => {
+      toolName = res?.hostContext?.toolInfo?.tool?.name || "";
+      notify("ui/notifications/initialized", {});
+    })
+    .catch(() => notify("ui/notifications/initialized", {}));
+
+  // ---- Rendering ----
+  function show({ cls, icon, title, req, meta, actions = [] }) {
+    const card = $("card");
+    card.className = "card " + (cls || "");
+    $("icon").innerHTML = ICONS[icon];
+    $("title").textContent = title;
+    $("req").textContent = req || ""; $("req").hidden = !req;
+    $("metaText").textContent = meta || ""; $("meta").hidden = !meta;
+    const box = $("actions"); box.innerHTML = ""; box.hidden = !actions.length;
+    for (const a of actions) {
+      const b = document.createElement("button");
+      b.textContent = a.label; if (a.primary) b.className = "primary";
+      b.onclick = async () => { b.disabled = true; try { await a.run(); } finally { b.disabled = false; } };
+      box.appendChild(b);
+    }
+    card.hidden = false;
+  }
+  function hide() { stop(); $("card").hidden = true; }
+  function stop() { clearTimeout(pollTimer); clearInterval(tickTimer); pollTimer = tickTimer = null; }
+
+  function parseResult(params) {
+    if (params.structuredContent) return params.structuredContent;
+    const text = (params.content || []).find((c) => c.type === "text")?.text;
+    try { return text ? JSON.parse(text) : {}; } catch { return {}; }
+  }
+
+  function onToolResult(params) {
+    const r = parseResult(params);
+    stop();
+    if (r.status === "WAITING_FOR_MEMBER_APPROVAL" && r.approval_id) {
+      approvalId = r.approval_id;
+      waiting(r.requested, r.expires_in, r.poll_seconds);
+    } else if (r.status === "NOT_APPROVED") {
+      show({ cls: "bad", icon: "x", title: "Not approved", req: r.requested,
+             meta: r.state === "denied" ? "You denied this request in the email." : "The approval didn't complete." });
+    } else {
+      const how = r.member_approval || r.approval?.how || r.token_chain?.["0_member_approval"]?.how;
+      if (how) show({ cls: "ok small", icon: "check", title: `Approved by you — ${how}` });
+      else hide();
+    }
+  }
+
+  function waiting(requested, expiresIn, pollSeconds) {
+    expiresAt = Date.now() + (expiresIn || 600) * 1000;
+    const render = () => {
+      const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+      if (!left) return expired(requested);
+      show({ icon: "mail", title: "Check your email to approve", req: requested,
+             meta: `Waiting for your approval · link valid ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`,
+             actions: [{ label: "Check now", run: () => check(false, requested) }] });
+    };
+    render();
+    tickTimer = setInterval(render, 1000);
+    const loop = async () => {
+      await check(false, requested);
+      if (tickTimer) pollTimer = setTimeout(loop, Math.max(3, pollSeconds || 5) * 1000);
+    };
+    pollTimer = setTimeout(loop, Math.max(3, pollSeconds || 5) * 1000);
+  }
+
+  function expired(requested) {
+    stop();
+    show({ cls: "expired", icon: "clock", title: "The approval link expired", req: requested,
+           actions: [{ label: "Send a new email", primary: true, run: () => check(true, requested) }] });
+  }
+
+  async function check(resend, requested) {
+    let res;
+    try {
+      const out = await request("tools/call", { name: "check_member_approval", arguments: { approval_id: approvalId, resend } });
+      res = parseResult(out || {});
+    } catch { return; }  // transient: the next poll tries again
+    if (res.state === "pending") {
+      if (resend) { stop(); waiting(res.requested || requested, res.expires_in, res.poll_seconds); }
+      return;
+    }
+    stop();
+    if (res.state === "approved") {
+      show({ cls: "ok", icon: "check", title: "Approved — continuing", req: res.requested || requested });
+      const text = `I approved it in the United email ("${res.requested || requested}"). Please continue` +
+                   (toolName ? ` by calling ${toolName} again with the same details.` : ".");
+      request("ui/message", { role: "user", content: [{ type: "text", text }] }).catch(() =>
+        show({ cls: "ok", icon: "check", title: "Approved", req: res.requested || requested,
+               meta: "Tell Claude to continue." }));
+    } else if (res.state === "denied") {
+      show({ cls: "bad", icon: "x", title: "You denied this request", req: res.requested || requested });
+    } else if (res.state === "expired") {
+      expired(res.requested || requested);
+    } else {
+      show({ cls: "bad", icon: "x", title: "This approval is no longer available", req: requested,
+             meta: "Ask Claude to try again." });
+    }
+  }
+})();
+</script>
+</body>
+</html>
