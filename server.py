@@ -363,6 +363,7 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
         note = "Your earlier approval link expired, so a new one was sent. " if resent else ""
         return None, {**info, "status": "WAITING_FOR_MEMBER_APPROVAL",
                       "approval_id": pending["id"], "expires_in": max(0, int(pending["expires_at"] - time.time())),
+                      "expires_at": int(pending["expires_at"]),
                       "poll_seconds": pending["interval"],
                       "message_for_member": f"{note}United sent you an approval request by email: \"{pending['message']}\". "
                                             f"Approve it (valid about {minutes} more minutes) and the result will "

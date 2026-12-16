@@ -124,7 +124,11 @@
     stop();
     if (r.status === "WAITING_FOR_MEMBER_APPROVAL" && r.approval_id) {
       approvalId = r.approval_id;
-      waiting(r.requested, r.expires_in, r.poll_seconds);
+      // The host re-draws cards (e.g. on scroll) and replays the original result: use the absolute
+      // expiry, and ask the server right away whether this request is still open.
+      const left = r.expires_at ? r.expires_at - Date.now() / 1000 : r.expires_in;
+      if (left <= 0) { expired(r.requested); }
+      else { waiting(r.requested, left, r.poll_seconds); check(false, r.requested); }
     } else if (r.status === "NOT_APPROVED") {
       show({ cls: "bad", icon: "x", title: "Not approved", req: r.requested,
              meta: r.state === "denied" ? "You denied this request in the email." : "The approval didn't complete." });
@@ -260,9 +264,8 @@
       show({ cls: "bad", icon: "x", title: "You denied this request", req: res.requested || requested });
     } else if (res.state === "expired") {
       expired(res.requested || requested);
-    } else {
-      show({ cls: "bad", icon: "x", title: "This approval is no longer available", req: requested,
-             meta: "Ask Claude to try again." });
+    } else {  // already used or replaced: this is an old card
+      show({ cls: "small done", icon: "check", title: "This request is finished", req: requested });
     }
   }
 })();
