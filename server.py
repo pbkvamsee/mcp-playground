@@ -361,10 +361,12 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
                       "approval_id": pending["id"], "expires_in": max(0, int(pending["expires_at"] - time.time())),
                       "poll_seconds": pending["interval"],
                       "message_for_member": f"{note}United sent you an approval request by email: \"{pending['message']}\". "
-                                            f"Approve it (valid about {minutes} more minutes). The approval card below "
-                                            "updates by itself once you approve.",
-                      "next_step": "Tell the member to approve the email. When the approval card (or the member) says "
-                                   "it is approved, call this tool again with the same details."}
+                                            f"Approve it (valid about {minutes} more minutes) and the result will "
+                                            "appear in the approval card above.",
+                      "next_step": "Keep your reply short: tell the member to approve the email and that the result "
+                                   "will appear in the approval card by itself. Do not call this tool again unless the "
+                                   "member asks you to, or your app shows no approval card (then call it again after "
+                                   "they say they approved)."}
     _drop_pending(key)
     if state != "approved":
         return None, {**info, "status": "NOT_APPROVED", "state": state}
