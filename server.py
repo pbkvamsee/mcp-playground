@@ -367,10 +367,11 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
                       "message_for_member": f"{note}United sent you an approval request by email: \"{pending['message']}\". "
                                             f"Approve it (valid about {minutes} more minutes) and the result will "
                                             "appear in the approval card above.",
-                      "next_step": "Keep your reply short: tell the member to approve the email and that the result "
-                                   "will appear in the approval card by itself. Do not call this tool again unless the "
-                                   "member asks you to, or your app shows no approval card (then call it again after "
-                                   "they say they approved)."}
+                      "next_step": "The approval card in the chat already shows this status and will show the result "
+                                   "by itself. Reply with one short sentence at most (e.g. 'Approve the email from United "
+                                   "and your result will appear above.'). Do not repeat the card's details and do not call "
+                                   "this tool again unless the member asks, or your app shows no approval card (then call "
+                                   "it again after they say they approved)."}
     _drop_pending(key)
     if state != "approved":
         return None, {**info, "status": "NOT_APPROVED", "state": state}
