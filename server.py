@@ -577,6 +577,13 @@ async def _decide(body: bytes, authorization: str) -> dict | None:
     messages = payload if isinstance(payload, list) else [payload]
     needed = set()
     for msg in messages:
+        if isinstance(msg, dict) and msg.get("method") and msg.get("method") != "tools/call":
+            params = msg.get("params") or {}
+            extra = params.get("uri", "") if isinstance(params, dict) else ""
+            if msg.get("method") == "initialize" and isinstance(params, dict):  # which client, and does it offer MCP Apps
+                caps = params.get("capabilities") or {}
+                extra = f"client={(params.get('clientInfo') or {}).get('name')} extensions={sorted((caps.get('extensions') or {}).keys())}"
+            logger.info("mcp %s %s", msg["method"], extra)
         if isinstance(msg, dict) and msg.get("method") == "tools/call":
             name = (msg.get("params") or {}).get("name", "")
             if name in TOOL_SCOPES and TOOL_SCOPES[name]:
