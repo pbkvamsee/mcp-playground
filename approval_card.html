@@ -133,7 +133,7 @@
       const how = r.member_approval || r.approval?.how || a.how;
       const since = r.approved_on || a.approved_on;
       const scope = r.approval_scope || a.scope;
-      if (how && how.startsWith("remembered")) rememberedChip(since, scope);
+      if (how && how.startsWith("remembered")) rememberedChip(since, scope, summarize(toolName, r));
       else if (how) show({ cls: "ok small", icon: "check", title: "Approved by you" });
       else hide();
     }
@@ -141,13 +141,14 @@
 
   function friendlyDate(iso) {
     if (!iso) return "earlier";
-    const d = new Date(iso + "T12:00:00");
+    const d = new Date(iso.length === 10 ? iso + "T12:00:00" : iso);  // full timestamps are UTC → local date
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   }
 
   // Standing access: say since when, and let the member take it back right here.
-  function rememberedChip(since, scope) {
+  function rememberedChip(since, scope, summary) {
     show({ cls: "ok small", icon: "check", title: `Using your approval from ${friendlyDate(since)}`,
+           detail: summary && summary.detail,
            actions: scope ? [{ label: "Remove access", run: () => removeAccess(scope) }] : [] });
   }
 

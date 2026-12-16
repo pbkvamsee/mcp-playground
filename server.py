@@ -13,7 +13,7 @@ import logging
 import os
 import secrets
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from html import escape
 from urllib.parse import urlencode
 
@@ -405,7 +405,7 @@ def _drop_pending(key: tuple) -> None:
 
 def _store_grant(user: str, scope: str, body: dict, old_refresh: str | None, approved_on: str | None = None) -> None:
     _GRANTS[(user, scope)] = {"access_token": body["access_token"],
-                              "approved_on": approved_on or date.today().isoformat(),
+                              "approved_on": approved_on or datetime.now(timezone.utc).isoformat(timespec="seconds"),  # UTC; the card shows local time
                               "refresh_token": body.get("refresh_token") or old_refresh,
                               "expires_at": time.time() + int(body.get("expires_in") or 600)}
 
