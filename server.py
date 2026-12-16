@@ -317,7 +317,9 @@ async def _member_approval(tool: str, message: str | None = None, detail_key: tu
         if grant and grant["expires_at"] > time.time() + 30:
             return grant["access_token"], {"status": "approved", "how": "remembered approval", "scope": scope}
         if grant and grant.get("refresh_token"):
-            status, body = await _token_call({"grant_type": "refresh_token", "refresh_token": grant["refresh_token"]})
+            # Ask for this one scope only: a refresh otherwise returns every scope on the member's consent.
+            status, body = await _token_call({"grant_type": "refresh_token", "refresh_token": grant["refresh_token"],
+                                              "scope": f"openid {scope} offline_access"})
             if status == 200 and body.get("access_token"):
                 _store_grant(user, scope, body, grant.get("refresh_token"))
                 return body["access_token"], {"status": "approved", "how": "remembered approval (refreshed)", "scope": scope}
