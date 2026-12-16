@@ -521,7 +521,10 @@ async def _decide(body: bytes, authorization: str) -> dict | None:
     if token is None:
         return _challenge(401, " ".join(sorted(needed)))
     granted = set(token.scopes or [])
-    missing = needed - granted
+    # CONNECT only means "a signed-in member": any valid token for this MCP satisfies it, whatever
+    # scopes the agent happened to request. Data access never comes from the agent token's scopes;
+    # it comes from the member's per-scope CIBA approvals.
+    missing = (needed - {CONNECT}) - granted
     if missing:
         client = (token.claims or {}).get("azp", "unknown")
         logger.info("step-up needed: client=%s missing=%s", client, sorted(missing))
