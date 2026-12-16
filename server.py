@@ -6,9 +6,11 @@ token lacks the scope gets 403 insufficient_scope, so the agent can step up.
 Demo checkout links do not reserve seats, charge money or write bookings.
 """
 
+import asyncio
 import json
 import logging
 import os
+import time
 from datetime import date
 from html import escape
 from urllib.parse import urlencode
@@ -33,12 +35,22 @@ DESCOPE_JWKS_URL = f"https://api.descope.com/{DESCOPE_PROJECT_ID}/.well-known/jw
 RESOURCE_METADATA_URL = f"{BASE_URL}/.well-known/oauth-protected-resource/mcp"
 PORT = int(os.environ.get("PORT", "8080"))
 
-# Token exchange (RFC 8693) demo: the MCP trades the agent's user token for a short-lived
-# token for a downstream API. Descope adds act.sub = this MCP's exchange client.
+# The MCP acts as the MCP Governor: one confidential Descope client ("MCP Governor (playground)")
+# used for token exchange (RFC 8693) to downstream APIs and for CIBA per-action approvals.
+# Token exchange: Descope adds act.sub = this client.
 DESCOPE_TOKEN_URL = f"https://api.descope.com/oauth2/v1/apps/{DESCOPE_PROJECT_ID}/token"
 TRIPS_API_URL = f"{BASE_URL}/api/trips"  # Descope resource "United Trips API (demo)"
 EXCHANGE_CLIENT_ID = os.environ.get("EXCHANGE_CLIENT_ID", "")
 EXCHANGE_CLIENT_SECRET = os.environ.get("EXCHANGE_CLIENT_SECRET", "")
+# CIBA (per-action approval) demo: the MCP asks Descope to get the member's approval for one checkout.
+DESCOPE_BC_AUTHORIZE_URL = f"https://api.descope.com/oauth2/v1/apps/{DESCOPE_PROJECT_ID}/bc-authorize"
+CIBA_CLIENT_ID = EXCHANGE_CLIENT_ID  # same Governor client
+CIBA_CLIENT_SECRET = EXCHANGE_CLIENT_SECRET
+CIBA_WAIT_SECONDS = int(os.environ.get("CIBA_WAIT_SECONDS", "45"))  # how long one tool call waits for approval
+KNOWN_AGENTS = {  # display labels only; decisions use the client ID (azp)
+    "https://claude.ai/oauth/mcp-oauth-client-metadata": "Claude",
+    "https://claude.ai/oauth/claude-code-client-metadata": "Claude Code",
+}
 # Claims shown back to the user. Raw tokens are never returned or logged.
 SHOWN_CLAIMS = ("sub", "loyalty_id", "azp", "client_id", "aud", "scope", "act", "iss", "iat", "exp")
 
@@ -83,7 +95,9 @@ TOOL_SCOPES = {
     "get_available_seats": "flights:read",
     "get_booking": "trips:read",
     "get_miles_balance": "mileageplus:read",
-    "create_checkout_link": "booking:write",
+    # Checkout needs a signed-in user, then a per-action CIBA approval for booking:write
+    # (no standing write access for the agent).
+    "create_checkout_link": "flights:read",
 }
 TOOL_NAMES = list(TOOL_SCOPES)
 SCOPES_SUPPORTED = sorted({scope for scope in TOOL_SCOPES.values() if scope})
@@ -282,19 +296,103 @@ def get_miles_balance() -> dict:
     }
 
 
+# Pending CIBA requests, keyed by (user, checkout details). In memory: fine for a single-instance demo.
+_PENDING_APPROVALS: dict[tuple, dict] = {}
+
+
+async def _ciba_start(login_hint: str, binding_message: str) -> dict:
+    form = {"client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET, "scope": "openid booking:write",
+            "login_hint": login_hint, "binding_message": binding_message}
+    async with httpx2.AsyncClient(timeout=10) as client:
+        resp = await client.post(DESCOPE_BC_AUTHORIZE_URL, data=form)
+    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"body": resp.text[:300]}
+    if resp.status_code != 200 or "auth_req_id" not in body:
+        detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription", "message", "body") if body.get(k)}
+        logger.warning("CIBA start failed: %s %s", resp.status_code, detail)
+        return {"status": "failed", "http_status": resp.status_code, **detail}
+    logger.info("CIBA approval requested (expires_in=%s)", body.get("expires_in"))
+    return {"status": "pending", "auth_req_id": body["auth_req_id"], "interval": int(body.get("interval") or 5),
+            "expires_at": time.time() + int(body.get("expires_in") or 300)}
+
+
+async def _ciba_poll(auth_req_id: str) -> tuple[str, str | None, dict]:
+    """One poll of the token endpoint. Returns (state, token, detail): state is approved/pending/denied/expired/failed."""
+    form = {"grant_type": "urn:openid:params:grant-type:ciba", "auth_req_id": auth_req_id,
+            "client_id": CIBA_CLIENT_ID, "client_secret": CIBA_CLIENT_SECRET}
+    async with httpx2.AsyncClient(timeout=10) as client:
+        resp = await client.post(DESCOPE_TOKEN_URL, data=form)
+    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    if resp.status_code == 200 and body.get("access_token"):
+        return "approved", body["access_token"], {}
+    err = body.get("error") or body.get("errorCode") or f"http_{resp.status_code}"
+    detail = {k: body.get(k) for k in ("error", "error_description", "errorCode", "errorDescription") if body.get(k)}
+    if err in ("authorization_pending", "slow_down"):
+        return "pending", None, detail
+    if err == "access_denied":
+        return "denied", None, detail
+    if err == "expired_token":
+        return "expired", None, detail
+    return "failed", None, {"http_status": resp.status_code, **detail}
+
+
 @mcp.tool
-def create_checkout_link(flight_number: str, origin: str, destination: str, departure_date: str) -> dict:
-    """Produce a link to a harmless DEMO checkout page. NO booking or payment occurs."""
+async def create_checkout_link(flight_number: str, origin: str, destination: str, departure_date: str) -> dict:
+    """Produce a link to a harmless DEMO checkout page. NO booking or payment occurs.
+
+    The member must approve each checkout: the MCP sends them an approval request (CIBA, by email)
+    and waits up to ~45 seconds. If they have not approved yet, call this tool again with the same
+    details after they approve.
+    """
     flight = _flight(flight_number)
     src, dst, day = _airport(origin), _airport(destination), _date(departure_date)
     if src == dst:
         raise ValueError("Origin and destination must be different")
+
+    auth = get_http_request().headers.get("authorization", "")
+    agent_claims = _claims(auth[7:].strip()) if auth.lower().startswith("bearer ") else {}
+    full = jwt.decode(auth[7:].strip(), options={"verify_signature": False}) if agent_claims else {}
+    user, email = agent_claims.get("sub"), full.get("email")
+    agent = KNOWN_AGENTS.get(agent_claims.get("azp", ""), agent_claims.get("azp", "an AI agent"))
+    if not (CIBA_CLIENT_ID and CIBA_CLIENT_SECRET):
+        return {"status": "APPROVAL_NOT_CONFIGURED", "demo": True}
+    if not email:
+        return {"status": "APPROVAL_UNAVAILABLE", "reason": "No email on the member's token to send the approval to", "demo": True}
+
+    key = (user, flight["flight_number"], src, dst, day)
+    pending = _PENDING_APPROVALS.get(key)
+    if not pending or pending["expires_at"] < time.time():
+        message = f"{agent} wants to start a checkout: {flight['flight_number']} {src}-{dst} on {day}"
+        pending = await _ciba_start(email, message)
+        if pending["status"] != "pending":
+            return {"status": "APPROVAL_REQUEST_FAILED", "approval": pending, "demo": True}
+        pending["message"] = message
+        _PENDING_APPROVALS[key] = pending
+
+    state, approval_token, detail = "pending", None, {}
+    deadline = min(time.time() + CIBA_WAIT_SECONDS, pending["expires_at"])
+    while state == "pending" and time.time() < deadline:
+        await asyncio.sleep(pending["interval"])
+        state, approval_token, detail = await _ciba_poll(pending["auth_req_id"])
+
+    approval = {"state": state, "requested": pending["message"], "sent_to": "the member's email on file", **detail}
+    if state == "pending":
+        return {"status": "WAITING_FOR_MEMBER_APPROVAL", "approval": approval, "demo": True,
+                "next_step": "Ask the member to approve the email from United (Descope), then call this tool again with the same details."}
+    _PENDING_APPROVALS.pop(key, None)
+    if state != "approved":
+        return {"status": "NOT_APPROVED", "approval": approval, "demo": True}
+
+    approval_claims = _claims(approval_token)
+    if approval_claims.get("sub") != user:  # approval must come from the same member the agent acts for
+        logger.warning("CIBA approval subject mismatch")
+        return {"status": "NOT_APPROVED", "approval": {**approval, "state": "wrong_user"}, "demo": True}
+    approval["approval_token"] = approval_claims
     query = urlencode({"flight": flight["flight_number"], "origin": src, "destination": dst, "date": day})
     return {
         "checkout_url": f"{BASE_URL}/demo/checkout?{query}",
         "flight_number": flight["flight_number"], "origin": src, "destination": dst,
-        "departure_date": day, "status": "NOT_BOOKED", "demo": True,
-        "notice": "Demonstration URL only. It cannot reserve a flight or collect payment.",
+        "departure_date": day, "status": "NOT_BOOKED", "approved_by_member": True, "approval": approval,
+        "demo": True, "notice": "Demonstration URL only. It cannot reserve a flight or collect payment.",
     }
 
 
