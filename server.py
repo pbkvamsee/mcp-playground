@@ -7,6 +7,7 @@ Demo checkout links do not reserve seats, charge money or write bookings.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -244,10 +245,12 @@ _PENDING_BY_ID: dict[str, tuple] = {}       # opaque approval_id (shown to the a
 
 # MCP Apps: the approval card shown in the chat while the member approves by email. It checks the
 # approval itself, so the member doesn't have to type "continue". Clients without MCP Apps get text.
-APPROVAL_CARD_URI = "ui://united/approval-card.html"
-APPROVAL_CARD = AppConfig(resource_uri=APPROVAL_CARD_URI)
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "approval_card.html"), encoding="utf-8") as _f:
     APPROVAL_CARD_HTML = _f.read()
+# The address carries a hash of the card, so any change to it makes clients load the new copy
+# (clients cache the card by its address).
+APPROVAL_CARD_URI = f"ui://united/approval-card-{hashlib.sha256(APPROVAL_CARD_HTML.encode()).hexdigest()[:10]}.html"
+APPROVAL_CARD = AppConfig(resource_uri=APPROVAL_CARD_URI, visibility=["model", "app"])
 
 
 def _caller() -> dict:
