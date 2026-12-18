@@ -689,24 +689,66 @@ mcp_app = mcp.http_app(path="/mcp")
 app = FastAPI(title="MCP + Descope + Poppy Playground", version="4.0.0", lifespan=mcp_app.lifespan)
 
 
+_HOME_GROUPS = [
+    ("Flights & status", "Public: no sign-in needed.", [
+        ("search_flights", "Flights between two airports on a date, with fares and seats left."),
+        ("get_flight_status", "On-time status, departure and arrival for a flight."),
+        ("lookup_airport", "Name, city and country for an airport code."),
+        ("get_baggage_allowance", "Carry-on and checked bag rules for a cabin."),
+        ("say_hello", "Checks that your assistant reached the server."),
+    ]),
+    ("Your MileagePlus account", "Sign in once, then approve each kind of data by email.", [
+        ("get_miles_balance", "Your MileagePlus miles and status."),
+        ("get_booking", "A trip by confirmation number, through token exchange to the Trips API."),
+        ("get_available_seats", "Open seats on a flight and cabin."),
+    ]),
+    ("Booking", "Approved by email every time.", [
+        ("create_checkout_link", "A checkout link for one flight and date. You review and pay on the page."),
+    ]),
+]
+_STARTED = time.time()
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "homepage.html"), encoding="utf-8") as _f:
+    HOMEPAGE_TEMPLATE = _f.read()
+
+
+def _home_access(tool: str) -> str:
+    approval = TOOL_APPROVALS.get(tool)
+    if not approval:
+        return '<span class="tag public">PUBLIC</span>', ""
+    scope, remember = approval
+    tag = '<span class="tag once">APPROVE ONCE · 30 DAYS</span>' if remember else '<span class="tag every">APPROVE EVERY TIME</span>'
+    return tag, scope
+
+
 @app.get("/", response_class=HTMLResponse)
-async def homepage():
-    items = "".join(f"<li><code>{escape(name)}</code></li>" for name in TOOL_NAMES)
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MCP Airline Playground</title><style>
-body{{font:16px system-ui,-apple-system,sans-serif;max-width:800px;margin:60px auto;padding:0 22px;color:#172b4d;line-height:1.6}}
-a{{color:#155eef}}code{{background:#f2f4f7;padding:2px 6px;border-radius:4px}}</style></head><body>
-<h1>MCP Airline Playground</h1><p><strong>9 MCP tools</strong> (8 mock airline tools + Hello World), auth decided per tool.</p>
-<p>FastMCP + Railway + Descope OAuth. Streamable HTTP endpoint: <code>/mcp</code></p>
-<h2>Tools</h2><ul>{items}</ul>
-<p><strong>All airline data is fictional.</strong> No real booking, fares, inventory or charges.</p>
-<ul><li><a href="/health">Health / tool list</a></li>
-<li><a href="/hello?name=Kishore">Public hello REST example</a></li>
-<li><a href="/.well-known/oauth-protected-resource/mcp">OAuth protected resource metadata</a></li>
-<li><a href="/.well-known/poppy.json">Poppy placeholder discovery</a></li>
-<li><a href="/docs">REST API docs</a></li></ul>
-<p>Public tools: <code>say_hello</code>, <code>search_flights</code>, <code>lookup_airport</code>, <code>get_baggage_allowance</code>, <code>get_flight_status</code>. Other tools need the member to connect (<code>account:connect</code>, identity only) and then approve each kind of access by email (CIBA): seats, trips and miles once (remembered 30 days), checkout every time.</p></body></html>"""
+async def homepage(request: Request):
+    rows = []
+    for title, note, tools in _HOME_GROUPS:
+        rows.append(f'<tr class="group"><td colspan="4">{escape(title)}<span>{escape(note)}</span></td></tr>')
+        for name, what in tools:
+            tag, scope = _home_access(name)
+            rows.append(f"<tr><td><code>{escape(name)}</code></td><td>{escape(what)}</td><td>{tag}</td>"
+                        f'<td class="scope">{escape(scope)}</td></tr>')
+    listed = [t for _, _, tools in _HOME_GROUPS for t, _ in tools]
+    up = int(time.time() - _STARTED)
+    uptime = f"{up // 86400}D {up % 86400 // 3600}H" if up >= 86400 else f"{up // 3600}H {up % 3600 // 60}M"
+    version = (os.getenv("RAILWAY_GIT_COMMIT_SHA") or "dev")[:7]
+    logo_url = os.getenv("HOMEPAGE_LOGO_URL", "")
+    logo = f'<img src="{escape(logo_url)}" alt="">' if logo_url.startswith("https://") else ""
+    base = str(request.base_url).rstrip("/")
+    if "localhost" not in base and "127.0.0.1" not in base:
+        base = base.replace("http://", "https://", 1)  # Railway terminates TLS at its proxy
+    values = {
+        "{{TOOL_ROWS}}": "".join(rows), "{{TOOL_COUNT}}": str(len(listed)),
+        "{{PUBLIC_COUNT}}": str(sum(1 for t in listed if t not in TOOL_APPROVALS)),
+        "{{APPROVAL_COUNT}}": str(sum(1 for t in listed if t in TOOL_APPROVALS)),
+        "{{UPTIME}}": uptime, "{{VERSION}}": escape(version), "{{LOGO}}": logo,
+        "{{MCP_URL}}": escape(f"{base}/mcp"),
+    }
+    html = HOMEPAGE_TEMPLATE
+    for key, value in values.items():
+        html = html.replace(key, value)
+    return html
 
 
 @app.get("/hello")

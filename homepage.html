@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>United Airlines · MCP Server (Demo)</title>
+<meta name="description" content="United Airlines CIAM demo: an MCP server where AI assistants act for MileagePlus members, with every kind of access approved by the member.">
+<style>
+  :root {
+    --navy: #0c2340; --blue: #0033a0; --blue-2: #1a5fd1; --sky: #e6f1fb; --atmos: #6cace4; --ink: #0f172a; --muted: #5b6478;
+    --line: #e3e8f0; --paper: #ffffff; --bg: #f6f8fb; --ok: #12805c; --warn: #b45309;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; font: 16px/1.55 var(--sans); color: var(--ink); background: var(--bg); }
+  a { color: var(--blue); }
+  code, .mono { font-family: var(--mono); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 28px; }
+
+  /* Header */
+  header.top { position: sticky; top: 0; z-index: 10; background: linear-gradient(90deg, var(--navy), var(--blue)); color: #fff; border-bottom: 3px solid var(--atmos); }
+  header.top .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; color: #fff; text-decoration: none; white-space: nowrap; }
+  .brand svg { width: 28px; height: 28px; }
+  .wordmark { font-weight: 800; letter-spacing: .16em; font-size: 19px; }
+  .brand img { height: 30px; width: auto; display: block; }
+  .brand small { font-weight: 500; opacity: .85; padding-left: 12px; border-left: 1px solid rgba(255,255,255,.35); }
+  nav.links { display: flex; gap: 24px; margin-left: 24px; }
+  nav.links a { color: #fff; text-decoration: none; opacity: .9; font-size: 15px; }
+  nav.links a:hover { opacity: 1; text-decoration: underline; }
+  .live { margin-left: auto; display: flex; align-items: center; gap: 8px; font: 12px var(--mono); letter-spacing: .06em;
+          padding: 7px 14px; border-radius: 999px; border: 1px solid rgba(255,255,255,.35); background: rgba(255,255,255,.08); white-space: nowrap; }
+  .live i { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,.25); }
+
+  /* Hero */
+  .hero { background: radial-gradient(1200px 500px at 85% 10%, var(--sky), transparent), #fff; border-bottom: 1px solid var(--line); }
+  .hero .wrap { display: grid; grid-template-columns: 1.1fr .9fr; gap: 48px; align-items: center; padding-top: 84px; padding-bottom: 84px; }
+  .eyebrow { font: 13px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--blue); display: flex; align-items: center; gap: 12px; margin: 0 0 18px; }
+  .eyebrow::before { content: ""; width: 28px; height: 3px; background: var(--blue); border-radius: 2px; }
+  h1 { font-size: clamp(38px, 5.4vw, 60px); line-height: 1.05; letter-spacing: -.02em; margin: 0 0 22px; }
+  h1 em { font-style: normal; color: var(--blue); }
+  .lead { font-size: 19px; color: #334155; max-width: 560px; margin: 0 0 30px; }
+  .ctas { display: flex; gap: 14px; flex-wrap: wrap; }
+  .btn { display: inline-flex; align-items: center; gap: 10px; padding: 14px 22px; border-radius: 10px; font-weight: 600; text-decoration: none; border: 1.5px solid var(--blue); }
+  .btn.primary { background: linear-gradient(90deg, var(--navy), var(--blue)); color: #fff; border-color: transparent; box-shadow: 0 8px 22px rgba(21,70,184,.25); }
+  .btn.ghost { color: var(--blue); background: #fff; }
+  .works { margin-top: 28px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 14px; }
+  .chip { background: var(--sky); color: var(--navy); padding: 6px 12px; border-radius: 999px; font-weight: 600; font-size: 14px; }
+
+  /* Boarding pass */
+  .pass { background: #fff; border-radius: 18px; box-shadow: 0 30px 60px rgba(10,31,68,.18); transform: rotate(-2deg); overflow: hidden; border: 1px solid var(--line); }
+  .pass .band { background: linear-gradient(90deg, var(--navy), var(--blue)); color: #fff; padding: 14px 22px; font: 12px var(--mono); letter-spacing: .14em; display: flex; justify-content: space-between; }
+  .pass .route { display: flex; align-items: center; justify-content: space-between; padding: 22px 22px 8px; }
+  .pass .route b { font-size: 40px; letter-spacing: -.02em; display: block; line-height: 1; }
+  .pass .route span { font: 11px var(--mono); letter-spacing: .12em; color: var(--muted); }
+  .pass .route .plane { flex: 1; text-align: center; color: var(--blue); font-size: 22px; border-top: 2px dotted #c7d2e5; margin: 0 16px; padding-top: 4px; }
+  .pass .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 14px 22px 18px; border-top: 1px solid var(--line); margin-top: 12px; }
+  .pass .grid small { display: block; font: 10px var(--mono); letter-spacing: .12em; color: var(--muted); }
+  .pass .grid b { font: 600 14px var(--mono); }
+  .pass .grid .ok { color: var(--ok); }
+  .pass .stub { border-top: 2px dashed var(--line); padding: 14px 22px; display: flex; justify-content: space-between; align-items: center; background: #fbfcfe; }
+  .pass .stub code { font-size: 12px; color: var(--muted); }
+  .barcode { width: 92px; height: 36px; background: repeating-linear-gradient(90deg, var(--ink) 0 2px, transparent 2px 4px, var(--ink) 4px 5px, transparent 5px 8px); }
+
+  /* Strip */
+  .strip { background: linear-gradient(90deg, var(--navy), var(--blue)); color: #fff; border-bottom: 4px solid var(--atmos); }
+  .strip .wrap { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .strip div > div { padding: 22px 0; border-right: 1px solid rgba(255,255,255,.18); padding-left: 20px; }
+  .strip div > div:last-child { border-right: 0; }
+  .strip b { font-size: 28px; display: block; }
+  .strip span { font: 12px var(--mono); letter-spacing: .12em; opacity: .85; text-transform: uppercase; }
+
+  /* Sections */
+  section { padding: 88px 0; scroll-margin-top: 64px; }
+  section.alt { background: #fff; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  h2 { font-size: clamp(30px, 3.6vw, 40px); letter-spacing: -.015em; margin: 0 0 14px; line-height: 1.15; }
+  .sub { color: var(--muted); max-width: 640px; margin: 0 0 36px; font-size: 17px; }
+
+  .legs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+  .leg { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 22px; position: relative; }
+  .leg small { font: 12px var(--mono); letter-spacing: .12em; color: var(--blue); }
+  .leg h3 { margin: 8px 0 8px; font-size: 18px; }
+  .leg p { margin: 0; color: var(--muted); font-size: 15px; }
+
+  /* Tools board */
+  .board-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; flex-wrap: wrap; }
+  .clock { font: 13px var(--mono); letter-spacing: .1em; color: var(--muted); }
+  .clock b { color: var(--ink); }
+  .board { background: #fff; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .board table { width: 100%; border-collapse: collapse; }
+  .board th { text-align: left; font: 11px var(--mono); letter-spacing: .12em; color: var(--muted); text-transform: uppercase; padding: 14px 18px; background: #fbfcfe; border-bottom: 1px solid var(--line); }
+  .board td { padding: 14px 18px; border-bottom: 1px solid var(--line); vertical-align: top; font-size: 15px; }
+  .board tr.group td { background: var(--sky); font-weight: 700; color: var(--navy); }
+  .board tr.group span { font-weight: 400; color: var(--muted); margin-left: 8px; font-size: 14px; }
+  .board td code { font-size: 14px; font-weight: 600; }
+  .tag { display: inline-block; font: 600 11px var(--mono); letter-spacing: .06em; padding: 4px 9px; border-radius: 6px; white-space: nowrap; }
+  .tag.public { background: #e7f6ee; color: var(--ok); }
+  .tag.once { background: var(--sky); color: var(--blue); }
+  .tag.every { background: #fdf1e2; color: var(--warn); }
+  .scope { font: 12px var(--mono); color: var(--muted); }
+
+  /* Connect */
+  .url { display: flex; gap: 10px; align-items: center; background: var(--navy); color: #fff; border-radius: 12px; padding: 14px 16px; margin-bottom: 26px; max-width: 760px; }
+  .url code { flex: 1; font-size: 15px; overflow-x: auto; white-space: nowrap; }
+  .url button { font: 600 13px var(--sans); background: #fff; color: var(--navy); border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+  .connect-grid { display: grid; grid-template-columns: 1.3fr .7fr; gap: 24px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: -1px; }
+  .tabs button { font: 600 14px var(--sans); padding: 10px 16px; border: 1px solid var(--line); border-bottom: 0; background: #f1f4f9; border-radius: 10px 10px 0 0; cursor: pointer; color: var(--muted); }
+  .tabs button[aria-selected="true"] { background: #fff; color: var(--navy); }
+  .panel { background: #fff; border: 1px solid var(--line); border-radius: 0 12px 12px 12px; padding: 24px 26px; }
+  .panel[hidden] { display: none; }
+  .panel ol { margin: 0; padding-left: 20px; }
+  .panel li { margin-bottom: 10px; }
+  .panel pre { background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 13px; }
+  .note { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
+  .note h3 { margin: 0 0 6px; font-size: 16px; }
+  .note p { margin: 0; color: var(--muted); font-size: 15px; }
+
+  /* Prompts */
+  .prompts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  .prompt { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+  .prompt p { margin: 0 0 8px; font-size: 17px; }
+  .prompt code { color: var(--blue); font-size: 13px; }
+  .prompt .tag { margin-left: 8px; }
+
+  /* Safety */
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: #fff; border: 1px solid var(--line); border-top: 3px solid var(--blue); border-radius: 12px; padding: 22px; }
+  .card small { font: 12px var(--mono); color: var(--blue); letter-spacing: .1em; }
+  .card h3 { margin: 6px 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+
+  footer { background: var(--navy); color: #cbd5e1; padding: 48px 0; font-size: 14px; }
+  footer .wrap { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 28px; }
+  footer a { color: #fff; display: block; margin-bottom: 6px; text-decoration: none; opacity: .9; }
+  footer h4 { color: #fff; margin: 0 0 10px; font-size: 14px; }
+  .fine { margin-top: 26px; font-size: 13px; opacity: .8; }
+
+  @media (max-width: 900px) {
+    nav.links { display: none; }
+    .hero .wrap, .connect-grid { grid-template-columns: 1fr; }
+    .legs, .cards { grid-template-columns: 1fr 1fr; }
+    .strip .wrap { grid-template-columns: 1fr 1fr; }
+    .prompts { grid-template-columns: 1fr; }
+    .board td:nth-child(4), .board th:nth-child(4) { display: none; }
+    footer .wrap { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) { .legs, .cards { grid-template-columns: 1fr; } .live { display: none; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top">
+      {{LOGO}}
+      <span class="wordmark">UNITED</span> <small>MCP Server · Demo</small>
+    </a>
+    <nav class="links">
+      <a href="#how">How it works</a><a href="#tools">Tools</a><a href="#connect">Connect</a><a href="#security">Security</a>
+    </nav>
+    <div class="live" title="Server status"><i></i>LIVE · {{VERSION}} · UP {{UPTIME}}</div>
+  </div>
+</header>
+
+<div class="hero" id="top">
+  <div class="wrap">
+    <div>
+      <p class="eyebrow">Model Context Protocol · United Airlines · Demo</p>
+      <h1>United, <em>approved by you</em>, inside your AI assistant.</h1>
+      <p class="lead">One MCP server, {{TOOL_COUNT}} tools. Search flights, check status, see your seats, trips and MileagePlus miles, and start a checkout from the chat you already use. Nothing personal is shared until you approve it by email.</p>
+      <div class="ctas">
+        <a class="btn primary" href="#connect">Connect in a minute →</a>
+        <a class="btn ghost" href="#tools">See the departures board</a>
+      </div>
+      <div class="works">Works with <span class="chip">Claude</span><span class="chip">ChatGPT</span><span class="chip">Claude Code</span><span class="chip">any MCP client</span></div>
+    </div>
+    <div class="pass" aria-hidden="true">
+      <div class="band"><span>BOARDING PASS · TOOL CALL</span><span>DEMO</span></div>
+      <div class="route">
+        <div><b>YOU</b><span>YOUR ASSISTANT</span></div>
+        <div class="plane">✈</div>
+        <div style="text-align:right"><b>UA</b><span>UNITED AIRLINES</span></div>
+      </div>
+      <div class="grid">
+        <div><small>TOOL</small><b>get_booking</b></div>
+        <div><small>ACCESS</small><b>trips:read</b></div>
+        <div><small>STATUS</small><b class="ok">Approved ✓</b></div>
+      </div>
+      <div class="stub"><code>{ "booking_reference": "DEMO123" }</code><div class="barcode"></div></div>
+    </div>
+  </div>
+</div>
+
+<div class="strip">
+  <div class="wrap">
+    <div><b>{{TOOL_COUNT}}</b><span>tools</span></div>
+    <div><b>{{PUBLIC_COUNT}}</b><span>public, no sign-in</span></div>
+    <div><b>{{APPROVAL_COUNT}}</b><span>approved by you</span></div>
+    <div><b>OAuth 2.1</b><span>PKCE · email approval · act</span></div>
+  </div>
+</div>
+
+<section id="how">
+  <div class="wrap">
+    <p class="eyebrow">Flight plan</p>
+    <h2>Four legs, one conversation.</h2>
+    <p class="sub">Connecting shares who you are, nothing more. Each kind of data is a separate, explicit approval.</p>
+    <div class="legs">
+      <div class="leg"><small>LEG 01</small><h3>You ask, in plain words</h3><p>"What's my miles balance?" is enough. The assistant picks the tool and fills in the details.</p></div>
+      <div class="leg"><small>LEG 02</small><h3>You connect once</h3><p>Sign in with MileagePlus. The assistant gets identity only (<code>account:connect</code>): no trips, miles or bookings.</p></div>
+      <div class="leg"><small>LEG 03</small><h3>You approve by email</h3><p>The first time the assistant needs your data, you get an email. Approve it, and a card in the chat shows the answer.</p></div>
+      <div class="leg"><small>LEG 04</small><h3>The server calls on your behalf</h3><p>Your approval is exchanged for a short-lived token for that one API. It records that an agent is acting for you (<code>act</code>).</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="tools">
+  <div class="wrap">
+    <div class="board-head">
+      <div>
+        <p class="eyebrow">Departures</p>
+        <h2>{{TOOL_COUNT}} tools, boarding now.</h2>
+        <p class="sub">Every tool the assistant can call, with the access it needs. Tools that need your approval show an approval card in the chat.</p>
+      </div>
+      <div class="clock">CHICAGO <b id="clock">--:--</b> · ORD</div>
+    </div>
+    <div class="board">
+      <table>
+        <thead><tr><th>Tool</th><th>What it does</th><th>Access</th><th>Scope</th></tr></thead>
+        <tbody>{{TOOL_ROWS}}</tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="connect">
+  <div class="wrap">
+    <p class="eyebrow">Check-in</p>
+    <h2>Connect in about a minute.</h2>
+    <p class="sub">The server speaks Streamable HTTP, so it works with any MCP client. Paste one URL; there's nothing to install.</p>
+    <div class="url"><code id="mcp-url">{{MCP_URL}}</code><button type="button" id="copy">Copy</button></div>
+    <div class="connect-grid">
+      <div>
+        <div class="tabs" role="tablist">
+          <button role="tab" aria-selected="true" data-tab="claude">Claude</button>
+          <button role="tab" aria-selected="false" data-tab="chatgpt">ChatGPT</button>
+          <button role="tab" aria-selected="false" data-tab="code">Claude Code &amp; others</button>
+        </div>
+        <div class="panel" data-panel="claude">
+          <ol>
+            <li>In Claude (desktop or claude.ai), open <b>Settings → Connectors</b> and add a <b>custom connector</b> with the URL above.</li>
+            <li>Click <b>Connect</b> and sign in with MileagePlus. Claude asks only to connect your account.</li>
+            <li>Ask for your miles, seats or a booking. Approve the email, and the answer appears in a card in the chat.</li>
+          </ol>
+        </div>
+        <div class="panel" data-panel="chatgpt" hidden>
+          <ol>
+            <li>In ChatGPT, add a custom connector (MCP) with the URL above. Custom connectors may need developer mode, depending on your plan.</li>
+            <li>Sign in with MileagePlus when ChatGPT asks.</li>
+            <li>Ask for a flight or your miles. After you approve the email, tell ChatGPT you've approved, and it fetches the result.</li>
+          </ol>
+        </div>
+        <div class="panel" data-panel="code" hidden>
+          <p>Add the server from your terminal, then sign in from <code>/mcp</code>:</p>
+          <pre>claude mcp add --transport http airline-playground {{MCP_URL}}</pre>
+          <p>Other MCP clients (Cursor, VS Code and more): add a Streamable HTTP server with the same URL. Clients without approval cards still work: approve the email, then say "approved".</p>
+        </div>
+      </div>
+      <div>
+        <div class="note"><h3>Signing in</h3><p>OAuth 2.1 with PKCE through Descope. Agents register automatically (client ID metadata documents or dynamic registration). Discovery: <a href="/.well-known/oauth-protected-resource/mcp">protected-resource metadata</a>.</p></div>
+        <div class="note"><h3>Personal agents</h3><p>Building your own agent? Discovery for the Personal Agent Protocol lives at <a href="/.well-known/poppy.json">/.well-known/poppy.json</a>.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <p class="eyebrow">Say it like a passenger</p>
+    <h2>No flight codes required.</h2>
+    <p class="sub">Each of these becomes a tool call. The tool it lands on is shown underneath.</p>
+    <div class="prompts">
+      <div class="prompt"><p>"Any United flights from Chicago to Hyderabad on Dec 20?"</p><code>→ search_flights</code><span class="tag public">PUBLIC</span></div>
+      <div class="prompt"><p>"Is DEMO101 on time?"</p><code>→ get_flight_status</code><span class="tag public">PUBLIC</span></div>
+      <div class="prompt"><p>"What's my MileagePlus balance?"</p><code>→ get_miles_balance</code><span class="tag once">APPROVE ONCE</span></div>
+      <div class="prompt"><p>"Show my booking DEMO123 and the token chain."</p><code>→ get_booking</code><span class="tag once">APPROVE ONCE</span></div>
+      <div class="prompt"><p>"Which window seats are open on DEMO101?"</p><code>→ get_available_seats</code><span class="tag once">APPROVE ONCE</span></div>
+      <div class="prompt"><p>"Start a checkout for DEMO101, Milwaukee to Chicago, Dec 20."</p><code>→ create_checkout_link</code><span class="tag every">EVERY TIME</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="security">
+  <div class="wrap">
+    <p class="eyebrow">Safety card</p>
+    <h2>Built so you stay in control.</h2>
+    <p class="sub">The agent never gets more than you approved, and you can see and take back what it has.</p>
+    <div class="cards">
+      <div class="card"><small>01</small><h3>Connect is identity only</h3><p>Signing in gives the assistant <code>account:connect</code>: who you are, not your data.</p></div>
+      <div class="card"><small>02</small><h3>You approve each kind of data</h3><p>Seats, trips and miles each need their own email approval, remembered for 30 days. You can remove access from the card.</p></div>
+      <div class="card"><small>03</small><h3>Checkout asks every time</h3><p>Anything that acts like a purchase needs a fresh approval for that exact flight and date.</p></div>
+      <div class="card"><small>04</small><h3>Same member, checked</h3><p>The server only uses an approval if the person who approved is the member the agent is acting for.</p></div>
+      <div class="card"><small>05</small><h3>Narrow, short-lived tokens</h3><p>Downstream tokens are for one API and one scope, last 10 minutes, and carry an <code>act</code> claim naming who acts for you.</p></div>
+      <div class="card"><small>06</small><h3>Demo data only</h3><p>Flights, bookings, miles and checkout are fictional. Nothing is booked, charged or stored about you.</p></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div>
+      <h4><span class="wordmark">UNITED</span> MCP Server · Demo</h4>
+      <p>A proof of concept by United Airlines CIAM: how personal AI agents act for MileagePlus members, with Descope for sign-in, email approvals and token exchange.</p>
+      <p class="fine">Internal demo, not a public United service. All flight, booking, miles and checkout data is fictional: nothing is booked, charged or stored.</p>
+    </div>
+    <div>
+      <h4>Developers</h4>
+      <a href="/health">Health and tool list</a>
+      <a href="/.well-known/oauth-protected-resource/mcp">OAuth protected-resource metadata</a>
+      <a href="/.well-known/poppy.json">Personal agent discovery</a>
+      <a href="/docs">REST API docs</a>
+    </div>
+    <div>
+      <h4>Learn</h4>
+      <a href="https://www.united.com">united.com</a>
+      <a href="https://modelcontextprotocol.io">About MCP</a>
+      <a href="https://modelcontextprotocol.io/extensions/apps/overview">MCP Apps (approval cards)</a>
+      <a href="https://www.rfc-editor.org/rfc/rfc8693">Token exchange (RFC 8693)</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var tabs = document.querySelectorAll('[role="tab"]');
+    tabs.forEach(function (t) {
+      t.addEventListener('click', function () {
+        tabs.forEach(function (x) { x.setAttribute('aria-selected', x === t ? 'true' : 'false'); });
+        document.querySelectorAll('.panel').forEach(function (p) { p.hidden = p.dataset.panel !== t.dataset.tab; });
+      });
+    });
+    var copy = document.getElementById('copy');
+    copy.addEventListener('click', function () {
+      var text = document.getElementById('mcp-url').textContent;
+      (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(function () {
+        copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy'; }, 1500);
+      }).catch(function () { copy.textContent = 'Select it'; });
+    });
+    var clock = document.getElementById('clock');
+    function tick() {
+      try { clock.textContent = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'America/Chicago' }); } catch (e) {}
+    }
+    tick(); setInterval(tick, 30000);
+  })();
+</script>
+</body>
+</html>
