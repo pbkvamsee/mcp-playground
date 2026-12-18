@@ -691,19 +691,19 @@ app = FastAPI(title="MCP + Descope + Poppy Playground", version="4.0.0", lifespa
 
 _HOME_GROUPS = [
     ("Flights & status", "Public: no sign-in needed.", [
-        ("search_flights", "Flights between two airports on a date, with fares and seats left."),
-        ("get_flight_status", "On-time status, departure and arrival for a flight."),
-        ("lookup_airport", "Name, city and country for an airport code."),
-        ("get_baggage_allowance", "Carry-on and checked bag rules for a cabin."),
+        ("search_flights", "Demo flights between two airport codes on a date, with fares and seats left."),
+        ("get_flight_status", "Simulated status for DEMO101 or DEMO202."),
+        ("lookup_airport", "Demo details for ORD, IST, MKE, JFK, LHR, HYD or DXB."),
+        ("get_baggage_allowance", "A made-up bag policy for Economy or Business."),
         ("say_hello", "Checks that your assistant reached the server."),
     ]),
-    ("Your MileagePlus account", "Sign in once, then approve each kind of data by email.", [
-        ("get_miles_balance", "Your MileagePlus miles and status."),
-        ("get_booking", "A trip by confirmation number, through token exchange to the Trips API."),
-        ("get_available_seats", "Open seats on a flight and cabin."),
+    ("Your MileagePlus account", "Connect once, then approve each kind of data by email.", [
+        ("get_miles_balance", "A fixed demo miles balance and tier, not your real miles."),
+        ("get_booking", "Demo booking DEMO123, fetched from the Trips API through token exchange."),
+        ("get_available_seats", "A fictional seat map for DEMO101 or DEMO202."),
     ]),
     ("Booking", "Approved by email every time.", [
-        ("create_checkout_link", "A checkout link for one flight and date. You review and pay on the page."),
+        ("create_checkout_link", "A link to a demo checkout page. Nothing is booked or paid."),
     ]),
 ]
 _STARTED = time.time()
