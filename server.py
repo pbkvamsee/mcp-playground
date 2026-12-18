@@ -721,7 +721,7 @@ def _home_access(tool: str) -> str:
 
 
 @app.get("/", response_class=HTMLResponse)
-async def homepage(request: Request):
+async def homepage():
     rows = []
     for title, note, tools in _HOME_GROUPS:
         rows.append(f'<tr class="group"><td colspan="4">{escape(title)}<span>{escape(note)}</span></td></tr>')
@@ -735,15 +735,12 @@ async def homepage(request: Request):
     version = (os.getenv("RAILWAY_GIT_COMMIT_SHA") or "dev")[:7]
     logo_url = os.getenv("HOMEPAGE_LOGO_URL", "")
     logo = f'<img src="{escape(logo_url)}" alt="">' if logo_url.startswith("https://") else ""
-    base = str(request.base_url).rstrip("/")
-    if "localhost" not in base and "127.0.0.1" not in base:
-        base = base.replace("http://", "https://", 1)  # Railway terminates TLS at its proxy
     values = {
         "{{TOOL_ROWS}}": "".join(rows), "{{TOOL_COUNT}}": str(len(listed)),
         "{{PUBLIC_COUNT}}": str(sum(1 for t in listed if t not in TOOL_APPROVALS)),
         "{{APPROVAL_COUNT}}": str(sum(1 for t in listed if t in TOOL_APPROVALS)),
         "{{UPTIME}}": uptime, "{{VERSION}}": escape(version), "{{LOGO}}": logo,
-        "{{MCP_URL}}": escape(f"{base}/mcp"),
+        "{{MCP_URL}}": escape(MCP_SERVER_URL),  # same URL as the OAuth resource metadata
     }
     html = HOMEPAGE_TEMPLATE
     for key, value in values.items():
