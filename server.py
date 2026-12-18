@@ -697,7 +697,7 @@ _HOME_GROUPS = [
         ("get_baggage_allowance", "A made-up bag policy for Economy or Business."),
         ("say_hello", "Checks that your assistant reached the server."),
     ]),
-    ("Your MileagePlus account", "Connect once, then approve each kind of data by email.", [
+    ("Your loyalty account", "Connect once, then approve each kind of data by email.", [
         ("get_miles_balance", "A fixed demo miles balance and tier, not your real miles."),
         ("get_booking", "Demo booking DEMO123, fetched from the Trips API through token exchange."),
         ("get_available_seats", "A fictional seat map for DEMO101 or DEMO202."),

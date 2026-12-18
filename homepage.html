@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>United MCP Playground (Demo)</title>
-<meta name="description" content="United Airlines CIAM demo: an MCP server where AI assistants act for MileagePlus members, with every kind of access approved by the member.">
+<title>Airline MCP Playground (Demo)</title>
+<meta name="description" content="A demo MCP server where AI assistants act for airline loyalty members, with every kind of access approved by the member.">
 <style>
   :root {
     --navy: #0c2340; --blue: #0033a0; --blue-2: #1a5fd1; --sky: #e6f1fb; --atmos: #6cace4; --ink: #0f172a; --muted: #5b6478;
@@ -156,7 +156,7 @@
   <div class="wrap">
     <a class="brand" href="#top">
       {{LOGO}}
-      <span class="wordmark">UNITED</span> <small>MCP Playground · Demo</small>
+      <span class="wordmark">AIRLINE</span> <small>MCP Playground · Demo</small>
     </a>
     <nav class="links">
       <a href="#how">How it works</a><a href="#tools">Tools</a><a href="#connect">Connect</a><a href="#security">Security</a>
@@ -168,7 +168,7 @@
 <div class="hero" id="top">
   <div class="wrap">
     <div>
-      <p class="eyebrow">MCP Playground · United CIAM proof of concept</p>
+      <p class="eyebrow">MCP Playground · CIAM proof of concept</p>
       <h1>Agents act for members, <em>only with their approval</em>.</h1>
       <p class="lead">A test MCP server with {{TOOL_COUNT}} tools and demo data. It shows how an AI assistant connects with identity only, then gets each kind of member data (seats, trips, miles, checkout) only after the member approves it by email.</p>
       <div class="ctas">
@@ -182,7 +182,7 @@
       <div class="route">
         <div><b>YOU</b><span>YOUR ASSISTANT</span></div>
         <div class="plane">✈</div>
-        <div style="text-align:right"><b>MCP</b><span>UNITED PLAYGROUND</span></div>
+        <div style="text-align:right"><b>MCP</b><span>AIRLINE PLAYGROUND</span></div>
       </div>
       <div class="grid">
         <div><small>TOOL</small><b>get_booking</b></div>
@@ -210,7 +210,7 @@
     <p class="sub">Connecting shares who you are, nothing more. Each kind of data is a separate, explicit approval.</p>
     <div class="legs">
       <div class="leg"><small>LEG 01</small><h3>You ask, in plain words</h3><p>"What's my miles balance?" is enough. The assistant picks the tool and fills in the details.</p></div>
-      <div class="leg"><small>LEG 02</small><h3>You connect once</h3><p>Sign in with a MileagePlus test account (PingOne, through Descope). The assistant gets identity only (<code>account:connect</code>).</p></div>
+      <div class="leg"><small>LEG 02</small><h3>You connect once</h3><p>Sign in with a loyalty test account (PingOne, through Descope). The assistant gets identity only (<code>account:connect</code>).</p></div>
       <div class="leg"><small>LEG 03</small><h3>You approve by email</h3><p>The first time a tool needs your data, Descope emails you an approval request (CIBA). In Claude, a card in the chat shows the answer once you approve.</p></div>
       <div class="leg"><small>LEG 04</small><h3>The server calls on your behalf</h3><p>For trips, the approval is exchanged (RFC 8693) for a 10-minute token for the demo Trips API, with an <code>act</code> claim naming the MCP Governor.</p></div>
     </div>
@@ -223,7 +223,7 @@
       <div>
         <p class="eyebrow">Departures</p>
         <h2>{{TOOL_COUNT}} tools, all demo data.</h2>
-        <p class="sub">Every tool the assistant can call and the access it needs. Results are fictional; nothing reaches real United systems.</p>
+        <p class="sub">Every tool the assistant can call and the access it needs. Results are fictional; nothing reaches real airline systems.</p>
       </div>
       <div class="clock">CHICAGO <b id="clock">--:--</b> · ORD</div>
     </div>
@@ -252,7 +252,7 @@
         <div class="panel" data-panel="claude">
           <ol>
             <li>In Claude (desktop or claude.ai), open <b>Settings → Connectors</b> and add a <b>custom connector</b> with the URL above.</li>
-            <li>Click <b>Connect</b> and complete the sign-in with your MileagePlus test account. It asks only to connect your account.</li>
+            <li>Click <b>Connect</b> and complete the sign-in with your loyalty test account. It asks only to connect your account.</li>
             <li>Ask for your miles, seats or booking DEMO123. Approve the email, and the answer appears in a card in the chat. After a server restart, connect again if Claude asks you to sign in.</li>
           </ol>
         </div>
@@ -282,7 +282,7 @@
     <div class="prompts">
       <div class="prompt"><p>"Search flights ORD to HYD on 2026-12-20."</p><code>→ search_flights</code><span class="tag public">PUBLIC</span></div>
       <div class="prompt"><p>"Is DEMO101 on time?"</p><code>→ get_flight_status</code><span class="tag public">PUBLIC</span></div>
-      <div class="prompt"><p>"What's my MileagePlus miles balance?"</p><code>→ get_miles_balance</code><span class="tag once">APPROVE ONCE</span></div>
+      <div class="prompt"><p>"What's my miles balance?"</p><code>→ get_miles_balance</code><span class="tag once">APPROVE ONCE</span></div>
       <div class="prompt"><p>"Look up booking DEMO123 and show me the token chain."</p><code>→ get_booking</code><span class="tag once">APPROVE ONCE</span></div>
       <div class="prompt"><p>"Show seats on DEMO101 economy."</p><code>→ get_available_seats</code><span class="tag once">APPROVE ONCE</span></div>
       <div class="prompt"><p>"Create a checkout link for DEMO101 MKE to ORD on 2026-12-20."</p><code>→ create_checkout_link</code><span class="tag every">EVERY TIME</span></div>
@@ -301,7 +301,7 @@
       <div class="card"><small>03</small><h3>Checkout asks every time</h3><p>Anything that acts like a purchase needs a fresh approval for that exact flight and date.</p></div>
       <div class="card"><small>04</small><h3>Same member, checked</h3><p>The server only uses an approval if the person who approved is the member the agent is acting for.</p></div>
       <div class="card"><small>05</small><h3>Narrow, short-lived tokens</h3><p>Approval tokens carry one scope and last 10 minutes. The Trips API token is pinned to that API and carries <code>act</code>.</p></div>
-      <div class="card"><small>06</small><h3>Demo data only</h3><p>Flights, bookings, miles and checkout are fictional. Nothing is booked or charged, and no real United systems are called.</p></div>
+      <div class="card"><small>06</small><h3>Demo data only</h3><p>Flights, bookings, miles and checkout are fictional. Nothing is booked or charged, and no real airline systems are called.</p></div>
     </div>
   </div>
 </section>
@@ -309,9 +309,9 @@
 <footer>
   <div class="wrap">
     <div>
-      <h4><span class="wordmark">UNITED</span> MCP Playground · Demo</h4>
-      <p>A proof of concept by United Airlines CIAM: how personal AI agents act for MileagePlus members, with Descope for sign-in, email approvals and token exchange.</p>
-      <p class="fine">Internal demo, not a public United service. All flight, booking, miles and checkout data is fictional: nothing is booked, charged or stored.</p>
+      <h4><span class="wordmark">AIRLINE</span> MCP Playground · Demo</h4>
+      <p>A proof of concept: how personal AI agents act for airline loyalty members, with Descope for sign-in, email approvals and token exchange.</p>
+      <p class="fine">Internal demo, not a public service. All flight, booking, miles and checkout data is fictional: nothing is booked, charged or stored.</p>
     </div>
     <div>
       <h4>Developers</h4>
@@ -322,7 +322,6 @@
     </div>
     <div>
       <h4>Learn</h4>
-      <a href="https://www.united.com">united.com</a>
       <a href="https://modelcontextprotocol.io">About MCP</a>
       <a href="https://modelcontextprotocol.io/extensions/apps/overview">MCP Apps (approval cards)</a>
       <a href="https://www.rfc-editor.org/rfc/rfc8693">Token exchange (RFC 8693)</a>
